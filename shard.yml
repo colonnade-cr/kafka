@@ -1,0 +1,17 @@
+name: querious-kafka
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal Kafka / Redpanda binary wire protocol client, streaming TableProvider
+  source (JSON & Debezium CDC), and RecordBatchStream sink for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-connectors:
+    github: querious-cr/connectors
+    branch: main
