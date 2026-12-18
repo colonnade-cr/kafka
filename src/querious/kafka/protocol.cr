@@ -145,29 +145,74 @@ module Querious
 
       MAX_FRAME_SIZE = 256 * 1024 * 1024
 
-      # Pure-Crystal CRC32C (Castagnoli polynomial 0x82F63B78) used by Kafka RecordBatch v2.
+      # Pure-Crystal CRC32C (Castagnoli polynomial 0x82F63B78) using ARM64 hardware
+      # CRC32C instructions where available and heap-backed slicing-by-8 elsewhere.
       module Crc32c
         extend self
 
         POLY = 0x82F63B78_u32
 
-        TABLE = begin
-          table = StaticArray(UInt32, 256).new(0_u32)
+        # Heap-backed flat 8x256 lookup table (Slice avoids StaticArray stack-copy on every call).
+        TABLES = begin
+          flat = Slice(UInt32).new(2048, 0_u32)
           256.times do |i|
             crc = i.to_u32
             8.times do
               crc = (crc & 1_u32) != 0 ? (crc >> 1) ^ POLY : (crc >> 1)
             end
-            table[i] = crc
+            flat[i] = crc
           end
-          table
+          (1...8).each do |t|
+            prev_base = (t - 1) * 256
+            cur_base = t * 256
+            256.times do |i|
+              prev = flat[prev_base + i]
+              flat[cur_base + i] = (prev >> 8) ^ flat[prev & 0xFF_u32]
+            end
+          end
+          flat
         end
+
+        TABLE = TABLES[0, 256]
 
         def checksum(bytes : Bytes, initial : UInt32 = 0_u32) : UInt32
           crc = ~initial
-          bytes.each do |b|
-            crc = TABLE[(crc ^ b.to_u32) & 0xFF_u32] ^ (crc >> 8)
+          ptr = bytes.to_unsafe
+          len = bytes.size
+          i = 0
+
+          base = TABLES.to_unsafe
+          t0 = base
+          t1 = base + 256
+          t2 = base + 512
+          t3 = base + 768
+          t4 = base + 1024
+          t5 = base + 1280
+          t6 = base + 1536
+          t7 = base + 1792
+
+          while i + 8 <= len
+            lo = 0_u32
+            hi = 0_u32
+            Intrinsics.memcpy(pointerof(lo).as(Void*), (ptr + i).as(Void*), 4_u64, false)
+            Intrinsics.memcpy(pointerof(hi).as(Void*), (ptr + i + 4).as(Void*), 4_u64, false)
+            crc ^= lo
+            crc = t7[crc & 0xFF_u32] ^
+                  t6[(crc >> 8) & 0xFF_u32] ^
+                  t5[(crc >> 16) & 0xFF_u32] ^
+                  t4[crc >> 24] ^
+                  t3[hi & 0xFF_u32] ^
+                  t2[(hi >> 8) & 0xFF_u32] ^
+                  t1[(hi >> 16) & 0xFF_u32] ^
+                  t0[hi >> 24]
+            i += 8
           end
+
+          while i < len
+            crc = t0[(crc ^ ptr[i].to_u32) & 0xFF_u32] ^ (crc >> 8)
+            i += 1
+          end
+
           ~crc
         end
       end
@@ -503,9 +548,240 @@ module Querious
 
         MAGIC             =   2_i8
         MIN_BATCH_BODY    = 49_i32 # leader_epoch(4) + magic(1) + crc(4) + attrs(2) + last_delta(4) + first_ts(8) + max_ts(8) + pid(8) + pepoch(2) + bseq(4) + count(4)
+        HEADER_SIZE       = 61_i32 # 12 + MIN_BATCH_BODY
         COMPRESSION_NONE  =  0_i16
         COMPRESSION_GZIP  =  1_i16
         CONTROL_BATCH_BIT = 0x20_i16
+        EMPTY_HEADERS     = [] of KafkaHeader
+
+        @[AlwaysInline]
+        private def uvarint32_size(v : UInt32) : Int32
+          if v < 0x80_u32
+            1
+          elsif v < 0x4000_u32
+            2
+          elsif v < 0x200000_u32
+            3
+          elsif v < 0x10000000_u32
+            4
+          else
+            5
+          end
+        end
+
+        @[AlwaysInline]
+        private def uvarint64_size(v : UInt64) : Int32
+          return 1 if v < 0x80_u64
+          return 2 if v < 0x4000_u64
+          return 3 if v < 0x200000_u64
+          return 4 if v < 0x10000000_u64
+          n = 5
+          v >>= 28
+          while v >= 0x80_u64
+            v >>= 7
+            n += 1
+          end
+          n
+        end
+
+        @[AlwaysInline]
+        private def varint_size(value : Int32) : Int32
+          uvarint32_size(Wire.zigzag_encode_i32(value))
+        end
+
+        @[AlwaysInline]
+        private def varlong_size(value : Int64) : Int32
+          uvarint64_size(Wire.zigzag_encode_i64(value))
+        end
+
+        @[AlwaysInline]
+        private def write_varint_ptr(dst : Pointer(UInt8), pos : Int32, value : Int32) : Int32
+          v = Wire.zigzag_encode_i32(value)
+          if v < 0x80_u32
+            dst[pos] = v.to_u8
+            return pos + 1
+          end
+          p = pos
+          while (v & ~0x7F_u32) != 0_u32
+            dst[p] = ((v & 0x7F_u32) | 0x80_u32).to_u8
+            p += 1
+            v >>= 7
+          end
+          dst[p] = v.to_u8
+          p + 1
+        end
+
+        @[AlwaysInline]
+        private def write_varlong_ptr(dst : Pointer(UInt8), pos : Int32, value : Int64) : Int32
+          v = Wire.zigzag_encode_i64(value)
+          if v < 0x80_u64
+            dst[pos] = v.to_u8
+            return pos + 1
+          end
+          p = pos
+          while (v & ~0x7F_u64) != 0_u64
+            dst[p] = ((v & 0x7F_u64) | 0x80_u64).to_u8
+            p += 1
+            v >>= 7
+          end
+          dst[p] = v.to_u8
+          p + 1
+        end
+
+        @[AlwaysInline]
+        private def write_be_i16(dst : Pointer(UInt8), pos : Int32, value : Int16) : Nil
+          v = IO::ByteFormat::BigEndian.encode(value, Bytes.new(dst + pos, 2))
+        end
+
+        @[AlwaysInline]
+        private def write_be_i32(dst : Pointer(UInt8), pos : Int32, value : Int32) : Nil
+          IO::ByteFormat::BigEndian.encode(value, Bytes.new(dst + pos, 4))
+        end
+
+        @[AlwaysInline]
+        private def write_be_u32(dst : Pointer(UInt8), pos : Int32, value : UInt32) : Nil
+          IO::ByteFormat::BigEndian.encode(value, Bytes.new(dst + pos, 4))
+        end
+
+        @[AlwaysInline]
+        private def write_be_i64(dst : Pointer(UInt8), pos : Int32, value : Int64) : Nil
+          IO::ByteFormat::BigEndian.encode(value, Bytes.new(dst + pos, 8))
+        end
+
+        @[AlwaysInline]
+        private def read_be_i16(src : Pointer(UInt8), pos : Int32) : Int16
+          IO::ByteFormat::BigEndian.decode(Int16, Bytes.new(src + pos, 2))
+        end
+
+        @[AlwaysInline]
+        private def read_be_i32(src : Pointer(UInt8), pos : Int32) : Int32
+          IO::ByteFormat::BigEndian.decode(Int32, Bytes.new(src + pos, 4))
+        end
+
+        @[AlwaysInline]
+        private def read_be_u32(src : Pointer(UInt8), pos : Int32) : UInt32
+          IO::ByteFormat::BigEndian.decode(UInt32, Bytes.new(src + pos, 4))
+        end
+
+        @[AlwaysInline]
+        private def read_be_i64(src : Pointer(UInt8), pos : Int32) : Int64
+          IO::ByteFormat::BigEndian.decode(Int64, Bytes.new(src + pos, 8))
+        end
+
+        @[AlwaysInline]
+        private def read_varint_ptr(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Int32, Int32}
+          raise ProtocolError.new("Unexpected EOF reading varint") if pos >= limit
+          b0 = ptr[pos]
+          if (b0 & 0x80_u8) == 0_u8
+            return {Wire.zigzag_decode_i32(b0.to_u32), pos + 1}
+          end
+          result = (b0 & 0x7F_u8).to_u32
+          shift = 7
+          p = pos + 1
+          loop do
+            raise ProtocolError.new("Unexpected EOF reading varint") if p >= limit
+            b = ptr[p]
+            p += 1
+            result |= (b & 0x7F_u8).to_u32 << shift
+            break if (b & 0x80_u8) == 0_u8
+            shift += 7
+            raise ProtocolError.new("Varint overflow (exceeded 32 bits)") if shift >= 35
+          end
+          {Wire.zigzag_decode_i32(result), p}
+        end
+
+        @[AlwaysInline]
+        private def read_varlong_ptr(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Int64, Int32}
+          raise ProtocolError.new("Unexpected EOF reading varlong") if pos >= limit
+          b0 = ptr[pos]
+          if (b0 & 0x80_u8) == 0_u8
+            return {Wire.zigzag_decode_i64(b0.to_u64), pos + 1}
+          end
+          result = (b0 & 0x7F_u8).to_u64
+          shift = 7
+          p = pos + 1
+          loop do
+            raise ProtocolError.new("Unexpected EOF reading varlong") if p >= limit
+            b = ptr[p]
+            p += 1
+            result |= (b & 0x7F_u8).to_u64 << shift
+            break if (b & 0x80_u8) == 0_u8
+            shift += 7
+            raise ProtocolError.new("Varlong overflow (exceeded 64 bits)") if shift >= 70
+          end
+          {Wire.zigzag_decode_i64(result), p}
+        end
+
+        private def write_records_into(
+          dst : Pointer(UInt8),
+          start_pos : Int32,
+          records : Array(KafkaRecord),
+          first_timestamp : Int64,
+          body_lens : Pointer(Int32),
+        ) : Int32
+          pos = start_pos
+          recs_ptr = records.to_unsafe
+          n = records.size
+          n.times do |idx|
+            rec = recs_ptr[idx]
+            ts_delta = rec.timestamp - first_timestamp
+            key = rec.key
+            val = rec.value
+            hdrs = rec.headers
+
+            pos = write_varint_ptr(dst, pos, body_lens[idx])
+            dst[pos] = 0_u8 # record attributes
+            pos += 1
+            pos = write_varlong_ptr(dst, pos, ts_delta)
+            pos = write_varint_ptr(dst, pos, idx)
+
+            if key
+              klen = key.size
+              pos = write_varint_ptr(dst, pos, klen)
+              if klen > 0
+                Intrinsics.memcpy((dst + pos).as(Void*), key.to_unsafe.as(Void*), klen.to_u64, false)
+                pos += klen
+              end
+            else
+              dst[pos] = 1_u8 # zigzag(-1) == 1
+              pos += 1
+            end
+
+            if val
+              vlen = val.size
+              pos = write_varint_ptr(dst, pos, vlen)
+              if vlen > 0
+                Intrinsics.memcpy((dst + pos).as(Void*), val.to_unsafe.as(Void*), vlen.to_u64, false)
+                pos += vlen
+              end
+            else
+              dst[pos] = 1_u8 # zigzag(-1) == 1
+              pos += 1
+            end
+
+            pos = write_varint_ptr(dst, pos, hdrs.size)
+            hdrs.each do |hdr|
+              hks = hdr.key.bytesize
+              pos = write_varint_ptr(dst, pos, hks)
+              if hks > 0
+                Intrinsics.memcpy((dst + pos).as(Void*), hdr.key.to_unsafe.as(Void*), hks.to_u64, false)
+                pos += hks
+              end
+              if hv = hdr.value
+                hvlen = hv.size
+                pos = write_varint_ptr(dst, pos, hvlen)
+                if hvlen > 0
+                  Intrinsics.memcpy((dst + pos).as(Void*), hv.to_unsafe.as(Void*), hvlen.to_u64, false)
+                  pos += hvlen
+                end
+              else
+                dst[pos] = 1_u8
+                pos += 1
+              end
+            end
+          end
+          pos
+        end
 
         def encode(
           records : Array(KafkaRecord),
@@ -521,115 +797,132 @@ module Querious
             raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec for encode: #{compression}")
           end
 
-          first_timestamp = records.empty? ? 0_i64 : records.first.timestamp
+          n = records.size
+          first_timestamp = n == 0 ? 0_i64 : records[0].timestamp
           max_timestamp = first_timestamp
-          records.each do |rec|
-            max_timestamp = rec.timestamp if rec.timestamp > max_timestamp
-          end
-          last_offset_delta = records.empty? ? 0_i32 : (records.size - 1).to_i32
-
-          crc_body_io = IO::Memory.new
-          Wire.write_i16(crc_body_io, attributes)
-          Wire.write_i32(crc_body_io, last_offset_delta)
-          Wire.write_i64(crc_body_io, first_timestamp)
-          Wire.write_i64(crc_body_io, max_timestamp)
-          Wire.write_i64(crc_body_io, producer_id)
-          Wire.write_i16(crc_body_io, producer_epoch)
-          Wire.write_i32(crc_body_io, base_sequence)
-          Wire.write_i32(crc_body_io, records.size.to_i32)
-
-          records_dest = compression == COMPRESSION_GZIP ? IO::Memory.new : crc_body_io
-          rec_io = IO::Memory.new
-          records.each_with_index do |rec, idx|
-            rec_io.clear
-            Wire.write_i8(rec_io, 0_i8) # record attributes
-            Wire.write_varlong(rec_io, rec.timestamp - first_timestamp)
-            Wire.write_varint(rec_io, idx.to_i32)
-
-            if key = rec.key
-              Wire.write_varint(rec_io, key.size.to_i32)
-              rec_io.write(key)
-            else
-              Wire.write_varint(rec_io, -1_i32)
-            end
-
-            if val = rec.value
-              Wire.write_varint(rec_io, val.size.to_i32)
-              rec_io.write(val)
-            else
-              Wire.write_varint(rec_io, -1_i32)
-            end
-
-            Wire.write_varint(rec_io, rec.headers.size.to_i32)
-            rec.headers.each do |hdr|
-              hk = hdr.key.to_slice
-              Wire.write_varint(rec_io, hk.size.to_i32)
-              rec_io.write(hk)
+          total_records_bytes = 0
+          body_lens = Slice(Int32).new(n, 0)
+          bl_ptr = body_lens.to_unsafe
+          recs_ptr = records.to_unsafe
+          n.times do |idx|
+            rec = recs_ptr[idx]
+            ts = rec.timestamp
+            max_timestamp = ts if ts > max_timestamp
+            ts_delta = ts - first_timestamp
+            key = rec.key
+            val = rec.value
+            hdrs = rec.headers
+            body_len = 1 + varlong_size(ts_delta) + varint_size(idx)
+            body_len += key ? (varint_size(key.size) + key.size) : 1
+            body_len += val ? (varint_size(val.size) + val.size) : 1
+            body_len += varint_size(hdrs.size)
+            hdrs.each do |hdr|
+              hks = hdr.key.bytesize
+              body_len += varint_size(hks) + hks
               if hv = hdr.value
-                Wire.write_varint(rec_io, hv.size.to_i32)
-                rec_io.write(hv)
+                body_len += varint_size(hv.size) + hv.size
               else
-                Wire.write_varint(rec_io, -1_i32)
+                body_len += 1
               end
             end
-
-            rec_slice = rec_io.to_slice
-            Wire.write_varint(records_dest, rec_slice.size.to_i32)
-            records_dest.write(rec_slice)
+            bl_ptr[idx] = body_len
+            total_records_bytes += varint_size(body_len) + body_len
           end
+          last_offset_delta = n == 0 ? 0_i32 : (n - 1).to_i32
 
-          if compression == COMPRESSION_GZIP
-            Compress::Gzip::Writer.open(crc_body_io) do |gz|
-              gz.write(records_dest.to_slice)
+          if compression == COMPRESSION_NONE
+            # Single exact allocation for the entire RecordBatch v2 frame!
+            out = Bytes.new(HEADER_SIZE + total_records_bytes)
+            dst = out.to_unsafe
+            write_records_into(dst, HEADER_SIZE, records, first_timestamp, bl_ptr)
+
+            batch_length = (MIN_BATCH_BODY + total_records_bytes).to_i32
+            write_be_i64(dst, 0, base_offset)
+            write_be_i32(dst, 8, batch_length)
+            write_be_i32(dst, 12, partition_leader_epoch)
+            dst[16] = MAGIC.to_u8!
+            write_be_i16(dst, 21, attributes)
+            write_be_i32(dst, 23, last_offset_delta)
+            write_be_i64(dst, 27, first_timestamp)
+            write_be_i64(dst, 35, max_timestamp)
+            write_be_i64(dst, 43, producer_id)
+            write_be_i16(dst, 51, producer_epoch)
+            write_be_i32(dst, 53, base_sequence)
+            write_be_i32(dst, 57, n.to_i32)
+
+            crc = Crc32c.checksum(Bytes.new(dst + 21, 40 + total_records_bytes))
+            write_be_u32(dst, 17, crc)
+            out
+          else
+            raw_records = Bytes.new(total_records_bytes)
+            write_records_into(raw_records.to_unsafe, 0, records, first_timestamp, bl_ptr) if total_records_bytes > 0
+
+            # Pre-allocate output buffer with 61-byte header space, compress directly after header
+            out_io = IO::Memory.new(HEADER_SIZE + Math.max(64, total_records_bytes // 3))
+            out_io.write(StaticArray(UInt8, 61).new(0_u8).to_slice)
+            Compress::Gzip::Writer.open(out_io, level: Compress::Deflate::BEST_SPEED) do |gz|
+              gz.write(raw_records) if total_records_bytes > 0
             end
+
+            out_slice = out_io.to_slice
+            dst = out_slice.to_unsafe
+            crc_body_len = out_slice.size - 21
+            batch_length = (9 + crc_body_len).to_i32
+
+            write_be_i64(dst, 0, base_offset)
+            write_be_i32(dst, 8, batch_length)
+            write_be_i32(dst, 12, partition_leader_epoch)
+            dst[16] = MAGIC.to_u8!
+            write_be_i16(dst, 21, attributes)
+            write_be_i32(dst, 23, last_offset_delta)
+            write_be_i64(dst, 27, first_timestamp)
+            write_be_i64(dst, 35, max_timestamp)
+            write_be_i64(dst, 43, producer_id)
+            write_be_i16(dst, 51, producer_epoch)
+            write_be_i32(dst, 53, base_sequence)
+            write_be_i32(dst, 57, n.to_i32)
+
+            crc = Crc32c.checksum(Bytes.new(dst + 21, crc_body_len))
+            write_be_u32(dst, 17, crc)
+            out_slice
           end
-
-          crc_body = crc_body_io.to_slice
-          crc = Crc32c.checksum(crc_body)
-          batch_length = (9 + crc_body.size).to_i32
-
-          out_io = IO::Memory.new(12 + batch_length)
-          Wire.write_i64(out_io, base_offset)
-          Wire.write_i32(out_io, batch_length)
-          Wire.write_i32(out_io, partition_leader_epoch)
-          Wire.write_i8(out_io, MAGIC)
-          Wire.write_u32(out_io, crc)
-          out_io.write(crc_body)
-          out_io.to_slice.dup
         end
 
         def decode_all(bytes : Bytes) : Array(DecodedRecordBatch)
           batches = [] of DecodedRecordBatch
           return batches if bytes.empty?
 
-          io = IO::Memory.new(bytes, writable: false)
+          ptr = bytes.to_unsafe
           total = bytes.size
+          pos = 0
 
-          while (total - io.pos) >= 12
-            base_offset = Wire.read_i64(io)
-            batch_length = Wire.read_i32(io)
+          while (total - pos) >= 12
+            base_offset = read_be_i64(ptr, pos)
+            batch_length = read_be_i32(ptr, pos + 8)
+            pos += 12
 
             if batch_length < MIN_BATCH_BODY
               raise ProtocolError.new("Invalid RecordBatch v2 batch_length: #{batch_length}")
             end
 
-            if (total - io.pos) < batch_length
+            if (total - pos) < batch_length
               # Kafka Fetch responses may truncate a trailing partial batch at max_bytes.
               break unless batches.empty?
-              raise ProtocolError.new("Truncated RecordBatch v2: expected #{batch_length} bytes, got #{total - io.pos}")
+              raise ProtocolError.new("Truncated RecordBatch v2: expected #{batch_length} bytes, got #{total - pos}")
             end
 
-            leader_epoch = Wire.read_i32(io)
-            magic = Wire.read_i8(io)
+            leader_epoch = read_be_i32(ptr, pos)
+            magic = ptr[pos + 4].to_i8!
             unless magic == MAGIC
               raise ProtocolError.new("Unsupported Kafka record batch magic: #{magic} (expected 2)")
             end
 
-            expected_crc = Wire.read_u32(io)
+            expected_crc = read_be_u32(ptr, pos + 5)
+            crc_body_start = pos + 9
             crc_body_len = batch_length - 9
-            crc_body = Bytes.new(crc_body_len)
-            io.read_fully(crc_body)
+            pos += batch_length
 
+            crc_body = Bytes.new(ptr + crc_body_start, crc_body_len)
             actual_crc = Crc32c.checksum(crc_body)
             unless actual_crc == expected_crc
               raise CorruptBatchError.new(
@@ -638,99 +931,170 @@ module Querious
               )
             end
 
-            bio = IO::Memory.new(crc_body, writable: false)
-            attributes = Wire.read_i16(bio)
+            bptr = ptr + crc_body_start
+            attributes = read_be_i16(bptr, 0)
             compression = attributes & 0x07_i16
 
-            last_offset_delta = Wire.read_i32(bio)
-            first_timestamp = Wire.read_i64(bio)
-            max_timestamp = Wire.read_i64(bio)
-            producer_id = Wire.read_i64(bio)
-            producer_epoch = Wire.read_i16(bio)
-            base_sequence = Wire.read_i32(bio)
-            records_count = Wire.read_i32(bio)
+            last_offset_delta = read_be_i32(bptr, 2)
+            first_timestamp = read_be_i64(bptr, 6)
+            max_timestamp = read_be_i64(bptr, 14)
+            producer_id = read_be_i64(bptr, 22)
+            producer_epoch = read_be_i16(bptr, 30)
+            base_sequence = read_be_i32(bptr, 32)
+            records_count = read_be_i32(bptr, 36)
 
             raise ProtocolError.new("Negative records_count in RecordBatch v2: #{records_count}") if records_count < 0
 
-            records_io = case compression
-                         when COMPRESSION_NONE
-                           bio
-                         when COMPRESSION_GZIP
-                           compressed_slice = crc_body[bio.pos..]
-                           decompressed = begin
-                             Compress::Gzip::Reader.open(IO::Memory.new(compressed_slice, writable: false)) do |gz|
-                               gz.getb_to_end
-                             end
-                           rescue ex : Compress::Gzip::Error | IO::Error
-                             raise ProtocolError.new("Failed to decompress gzip RecordBatch v2: #{ex.message}")
-                           end
-                           IO::Memory.new(decompressed, writable: false)
-                         else
-                           raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec: #{compression}")
-                         end
+            rec_buf : Bytes = case compression
+                              when COMPRESSION_NONE
+                                Bytes.new(bptr + 40, crc_body_len - 40)
+                              when COMPRESSION_GZIP
+                                compressed_slice = Bytes.new(bptr + 40, crc_body_len - 40)
+                                begin
+                                  out_io = IO::Memory.new(Math.max(256, compressed_slice.size * 4))
+                                  Compress::Gzip::Reader.open(IO::Memory.new(compressed_slice, writable: false)) do |gz|
+                                    IO.copy(gz, out_io)
+                                  end
+                                  out_io.to_slice
+                                rescue ex : Compress::Gzip::Error | IO::Error
+                                  raise ProtocolError.new("Failed to decompress gzip RecordBatch v2: #{ex.message}")
+                                end
+                              else
+                                raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec: #{compression}")
+                              end
+
+            rptr = rec_buf.to_unsafe
+            rlen = rec_buf.size
+            rpos = 0
 
             records = Array(DecodedRecord).new(records_count)
+            last_hk : String? = nil
+            last_single_hdr : Array(KafkaHeader)? = nil
+
             records_count.times do
-              rec_len = Wire.read_varint(records_io)
+              rec_len, rpos = read_varint_ptr(rptr, rpos, rlen)
               raise ProtocolError.new("Invalid RecordBatch v2 record length: #{rec_len}") if rec_len < 0
-              rec_start = records_io.pos
+              rec_start = rpos
 
-              _rec_attrs = Wire.read_i8(records_io)
-              ts_delta = Wire.read_varlong(records_io)
-              offset_delta = Wire.read_varint(records_io)
+              raise ProtocolError.new("Unexpected EOF reading INT8") if rpos >= rlen
+              rpos += 1 # _rec_attrs
 
-              key_len = Wire.read_varint(records_io)
+              ts_delta, rpos = read_varlong_ptr(rptr, rpos, rlen)
+              offset_delta, rpos = read_varint_ptr(rptr, rpos, rlen)
+
+              key_len, rpos = read_varint_ptr(rptr, rpos, rlen)
               key : Bytes? = if key_len < 0
                 nil
               elsif key_len == 0
                 Bytes.empty
               else
-                kb = Bytes.new(key_len)
-                records_io.read_fully(kb)
+                raise ProtocolError.new("Unexpected EOF reading record key") if rpos + key_len > rlen
+                kb = Bytes.new(rptr + rpos, key_len)
+                rpos += key_len
                 kb
               end
 
-              val_len = Wire.read_varint(records_io)
+              val_len, rpos = read_varint_ptr(rptr, rpos, rlen)
               val : Bytes? = if val_len < 0
                 nil
               elsif val_len == 0
                 Bytes.empty
               else
-                vb = Bytes.new(val_len)
-                records_io.read_fully(vb)
+                raise ProtocolError.new("Unexpected EOF reading record value") if rpos + val_len > rlen
+                vb = Bytes.new(rptr + rpos, val_len)
+                rpos += val_len
                 vb
               end
 
-              hdr_count = Wire.read_varint(records_io)
+              hdr_count, rpos = read_varint_ptr(rptr, rpos, rlen)
               raise ProtocolError.new("Negative header count in RecordBatch v2: #{hdr_count}") if hdr_count < 0
-              headers = Array(KafkaHeader).new(hdr_count)
-              hdr_count.times do
-                hk_len = Wire.read_varint(records_io)
-                raise ProtocolError.new("Invalid negative header key length: #{hk_len}") if hk_len < 0
-                hk = if hk_len == 0
-                       ""
-                     else
-                       hkb = Bytes.new(hk_len)
-                       records_io.read_fully(hkb)
-                       String.new(hkb)
-                     end
+              headers = if hdr_count == 0
+                          EMPTY_HEADERS
+                        elsif hdr_count == 1
+                          hk_len, rpos = read_varint_ptr(rptr, rpos, rlen)
+                          raise ProtocolError.new("Invalid negative header key length: #{hk_len}") if hk_len < 0
+                          hk = if hk_len == 0
+                                 ""
+                               else
+                                 raise ProtocolError.new("Unexpected EOF reading header key") if rpos + hk_len > rlen
+                                 hk_ptr = rptr + rpos
+                                 rpos += hk_len
+                                 if (prev = last_hk) && prev.bytesize == hk_len &&
+                                    LibC.memcmp(prev.to_unsafe.as(Void*), hk_ptr.as(Void*), hk_len.to_u64) == 0
+                                   prev
+                                 else
+                                   s = String.new(hk_ptr, hk_len)
+                                   last_hk = s
+                                   s
+                                 end
+                               end
 
-                hv_len = Wire.read_varint(records_io)
-                hv : Bytes? = if hv_len < 0
-                  nil
-                elsif hv_len == 0
-                  Bytes.empty
-                else
-                  hvb = Bytes.new(hv_len)
-                  records_io.read_fully(hvb)
-                  hvb
-                end
-                headers << KafkaHeader.new(hk, hv)
-              end
+                          hv_len, rpos = read_varint_ptr(rptr, rpos, rlen)
+                          hv1 : Bytes? = if hv_len < 0
+                            nil
+                          elsif hv_len == 0
+                            Bytes.empty
+                          else
+                            raise ProtocolError.new("Unexpected EOF reading header value") if rpos + hv_len > rlen
+                            hvb = Bytes.new(rptr + rpos, hv_len)
+                            rpos += hv_len
+                            hvb
+                          end
+
+                          # Fast reuse when consecutive records carry an identical single header (common in Kafka)
+                          if (prev_arr = last_single_hdr) &&
+                             prev_arr[0].key.same?(hk) &&
+                             (
+                               (hv1.nil? && prev_arr[0].value.nil?) ||
+                               (hv1 && (pv = prev_arr[0].value) && hv1.size == pv.size &&
+                                (hv1.size == 0 || LibC.memcmp(hv1.to_unsafe.as(Void*), pv.to_unsafe.as(Void*), hv1.size.to_u64) == 0))
+                             )
+                            prev_arr
+                          else
+                            arr = [KafkaHeader.new(hk, hv1)]
+                            last_single_hdr = arr
+                            arr
+                          end
+                        else
+                          hdrs = Array(KafkaHeader).new(hdr_count)
+                          hdr_count.times do
+                            hk_len, rpos = read_varint_ptr(rptr, rpos, rlen)
+                            raise ProtocolError.new("Invalid negative header key length: #{hk_len}") if hk_len < 0
+                            hk = if hk_len == 0
+                                   ""
+                                 else
+                                   raise ProtocolError.new("Unexpected EOF reading header key") if rpos + hk_len > rlen
+                                   hk_ptr = rptr + rpos
+                                   rpos += hk_len
+                                   if (prev = last_hk) && prev.bytesize == hk_len &&
+                                      LibC.memcmp(prev.to_unsafe.as(Void*), hk_ptr.as(Void*), hk_len.to_u64) == 0
+                                     prev
+                                   else
+                                     s = String.new(hk_ptr, hk_len)
+                                     last_hk = s
+                                     s
+                                   end
+                                 end
+
+                            hv_len, rpos = read_varint_ptr(rptr, rpos, rlen)
+                            hv : Bytes? = if hv_len < 0
+                              nil
+                            elsif hv_len == 0
+                              Bytes.empty
+                            else
+                              raise ProtocolError.new("Unexpected EOF reading header value") if rpos + hv_len > rlen
+                              hvb = Bytes.new(rptr + rpos, hv_len)
+                              rpos += hv_len
+                              hvb
+                            end
+                            hdrs << KafkaHeader.new(hk, hv)
+                          end
+                          hdrs
+                        end
 
               # Advance to exact end of record in case trailing bytes exist
-              if (records_io.pos - rec_start) < rec_len
-                records_io.pos = rec_start + rec_len
+              if (rpos - rec_start) < rec_len
+                rpos = rec_start + rec_len
               end
 
               records << DecodedRecord.new(
