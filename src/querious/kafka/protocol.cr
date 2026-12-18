@@ -546,11 +546,11 @@ module Querious
       module RecordBatchV2
         extend self
 
-        MAGIC             =   2_i8
-        MIN_BATCH_BODY    = 49_i32 # leader_epoch(4) + magic(1) + crc(4) + attrs(2) + last_delta(4) + first_ts(8) + max_ts(8) + pid(8) + pepoch(2) + bseq(4) + count(4)
-        HEADER_SIZE       = 61_i32 # 12 + MIN_BATCH_BODY
-        COMPRESSION_NONE  =  0_i16
-        COMPRESSION_GZIP  =  1_i16
+        MAGIC             =     2_i8
+        MIN_BATCH_BODY    =   49_i32 # leader_epoch(4) + magic(1) + crc(4) + attrs(2) + last_delta(4) + first_ts(8) + max_ts(8) + pid(8) + pepoch(2) + bseq(4) + count(4)
+        HEADER_SIZE       =   61_i32 # 12 + MIN_BATCH_BODY
+        COMPRESSION_NONE  =    0_i16
+        COMPRESSION_GZIP  =    1_i16
         CONTROL_BATCH_BIT = 0x20_i16
         EMPTY_HEADERS     = [] of KafkaHeader
 
@@ -948,32 +948,32 @@ module Querious
             raise ProtocolError.new("Negative records_count in RecordBatch v2: #{records_count}") if records_count < 0
 
             rec_buf : Bytes = case compression
-                              when COMPRESSION_NONE
-                                Bytes.new(bptr + 40, crc_body_len - 40)
-                              when COMPRESSION_GZIP
-                                compressed_slice = Bytes.new(bptr + 40, crc_body_len - 40)
-                                begin
-                                  out_io = IO::Memory.new(Math.min(Math.max(256, compressed_slice.size * 4), 65_536))
-                                  chunk = Bytes.new(16_384)
-                                  total_decomp = 0_i64
-                                  Compress::Gzip::Reader.open(IO::Memory.new(compressed_slice, writable: false)) do |gz|
-                                    loop do
-                                      n = gz.read(chunk)
-                                      break if n == 0
-                                      total_decomp += n.to_i64
-                                      if total_decomp > MAX_DECOMPRESSED_BATCH_BYTES.to_i64
-                                        raise ProtocolError.new("Decompressed Kafka gzip RecordBatch v2 exceeds limit #{MAX_DECOMPRESSED_BATCH_BYTES}")
-                                      end
-                                      out_io.write(chunk[0, n])
-                                    end
-                                  end
-                                  out_io.to_slice
-                                rescue ex : Compress::Gzip::Error | IO::Error
-                                  raise ProtocolError.new("Failed to decompress gzip RecordBatch v2: #{ex.message}")
-                                end
-                              else
-                                raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec: #{compression}")
-                              end
+            when COMPRESSION_NONE
+              Bytes.new(bptr + 40, crc_body_len - 40)
+            when COMPRESSION_GZIP
+              compressed_slice = Bytes.new(bptr + 40, crc_body_len - 40)
+              begin
+                out_io = IO::Memory.new(Math.min(Math.max(256, compressed_slice.size * 4), 65_536))
+                chunk = Bytes.new(16_384)
+                total_decomp = 0_i64
+                Compress::Gzip::Reader.open(IO::Memory.new(compressed_slice, writable: false)) do |gz|
+                  loop do
+                    n = gz.read(chunk)
+                    break if n == 0
+                    total_decomp += n.to_i64
+                    if total_decomp > MAX_DECOMPRESSED_BATCH_BYTES.to_i64
+                      raise ProtocolError.new("Decompressed Kafka gzip RecordBatch v2 exceeds limit #{MAX_DECOMPRESSED_BATCH_BYTES}")
+                    end
+                    out_io.write(chunk[0, n])
+                  end
+                end
+                out_io.to_slice
+              rescue ex : Compress::Gzip::Error | IO::Error
+                raise ProtocolError.new("Failed to decompress gzip RecordBatch v2: #{ex.message}")
+              end
+            else
+              raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec: #{compression}")
+            end
 
             rptr = rec_buf.to_unsafe
             rlen = rec_buf.size
@@ -1063,7 +1063,7 @@ module Querious
                              (
                                (hv1.nil? && prev_arr[0].value.nil?) ||
                                (hv1 && (pv = prev_arr[0].value) && hv1.size == pv.size &&
-                                (hv1.size == 0 || LibC.memcmp(hv1.to_unsafe.as(Void*), pv.to_unsafe.as(Void*), hv1.size.to_u64) == 0))
+                               (hv1.size == 0 || LibC.memcmp(hv1.to_unsafe.as(Void*), pv.to_unsafe.as(Void*), hv1.size.to_u64) == 0))
                              )
                             prev_arr
                           else
