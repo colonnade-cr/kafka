@@ -25,14 +25,36 @@ private class MockKafkaBroker
   @mutex = Mutex.new
   @closed = Atomic(Bool).new(false)
   @topics = {} of String => Hash(Int32, Array(StoredRecord))
+  @control_offsets = {} of Tuple(String, Int32) => Set(Int64)
   @committed = {} of Tuple(String, String, Int32) => Tuple(Int64, String?)
+  @discovered_groups = Set(String).new
   @clients = [] of TCPSocket
+  @require_find_coordinator : Bool
+  @coordinator_host : String?
+  @coordinator_port : Int32?
 
-  def initialize(@host : String = "127.0.0.1", port : Int32 = 0)
+  def initialize(
+    @host : String = "127.0.0.1",
+    port : Int32 = 0,
+    @require_find_coordinator : Bool = false,
+    @coordinator_host : String? = nil,
+    @coordinator_port : Int32? = nil,
+  )
     @server = TCPServer.new(@host, port)
     @port = @server.local_address.port
     spawn { accept_loop }
     Fiber.yield
+  end
+
+  def inject_control_record(topic : String, partition : Int32) : Int64
+    @mutex.synchronize do
+      parts = (@topics[topic] ||= {} of Int32 => Array(StoredRecord))
+      log = (parts[partition] ||= [] of StoredRecord)
+      off = log.size.to_i64
+      log << StoredRecord.new(off, Time.utc.to_unix_ms, Bytes[0_u8, 0_u8, 0_u8, 1_u8], Bytes[0_u8, 0_u8, 0_u8, 0_u8], [] of Querious::Kafka::KafkaHeader)
+      (@control_offsets[{topic, partition}] ||= Set(Int64).new).add(off)
+      off
+    end
   end
 
   def create_topic(name : String, num_partitions : Int32 = 1) : Nil
@@ -86,6 +108,7 @@ private class MockKafkaBroker
       when Querious::Kafka::Protocol::PRODUCE
         req = Querious::Kafka::Protocol::ProduceRequest.decode(req_io)
         handle_produce(req, resp_io)
+        next if req.acks == 0_i16
       when Querious::Kafka::Protocol::FETCH
         req = Querious::Kafka::Protocol::FetchRequest.decode(req_io)
         handle_fetch(req, resp_io)
@@ -98,6 +121,12 @@ private class MockKafkaBroker
       when Querious::Kafka::Protocol::OFFSET_FETCH
         req = Querious::Kafka::Protocol::OffsetFetchRequest.decode(req_io)
         handle_offset_fetch(req, resp_io)
+      when Querious::Kafka::Protocol::FIND_COORDINATOR
+        req = Querious::Kafka::Protocol::FindCoordinatorRequest.decode(req_io)
+        handle_find_coordinator(req, resp_io)
+      when Querious::Kafka::Protocol::CREATE_TOPICS
+        req = Querious::Kafka::Protocol::CreateTopicsRequest.decode(req_io)
+        handle_create_topics(req, resp_io)
       else
         raise Querious::Kafka::ProtocolError.new("Unsupported API key: #{hdr.api_key}")
       end
@@ -231,24 +260,45 @@ private class MockKafkaBroker
             next
           end
 
-          # Pack available records up to partition_max_bytes into a RecordBatch v2
-          selected = [] of Querious::Kafka::KafkaRecord
-          approx_bytes = 64
-          base_offset = log[start_idx].offset
-          (start_idx...log.size).each do |i|
-            stored = log[i]
-            rec_est = 32 + (stored.key.try(&.size) || 0) + (stored.value.try(&.size) || 0)
-            break if !selected.empty? && (approx_bytes + rec_est) > pr.partition_max_bytes
-            approx_bytes += rec_est
-            selected << Querious::Kafka::KafkaRecord.new(
-              value: stored.value,
-              key: stored.key,
-              headers: stored.headers,
-              timestamp: stored.timestamp,
-            )
+          # Pack available records up to partition_max_bytes into RecordBatch v2 batch(es),
+          # preserving control batch boundaries when control offsets are injected.
+          ctrl_set = @control_offsets[{tr.topic, pr.partition}]?
+          if ctrl_set && !ctrl_set.empty?
+            out_io = IO::Memory.new
+            approx_bytes = 0
+            (start_idx...log.size).each do |i|
+              stored = log[i]
+              rec_est = 64 + (stored.key.try(&.size) || 0) + (stored.value.try(&.size) || 0)
+              break if out_io.pos > 0 && (approx_bytes + rec_est) > pr.partition_max_bytes
+              approx_bytes += rec_est
+              attrs = ctrl_set.includes?(stored.offset) ? Proto::RecordBatchV2::CONTROL_BATCH_BIT : 0_i16
+              rec = Querious::Kafka::KafkaRecord.new(
+                value: stored.value,
+                key: stored.key,
+                headers: stored.headers,
+                timestamp: stored.timestamp,
+              )
+              out_io.write(Proto::RecordBatchV2.encode([rec], base_offset: stored.offset, attributes: attrs))
+            end
+            batch_bytes = out_io.to_slice.dup
+          else
+            selected = [] of Querious::Kafka::KafkaRecord
+            approx_bytes = 64
+            base_offset = log[start_idx].offset
+            (start_idx...log.size).each do |i|
+              stored = log[i]
+              rec_est = 32 + (stored.key.try(&.size) || 0) + (stored.value.try(&.size) || 0)
+              break if !selected.empty? && (approx_bytes + rec_est) > pr.partition_max_bytes
+              approx_bytes += rec_est
+              selected << Querious::Kafka::KafkaRecord.new(
+                value: stored.value,
+                key: stored.key,
+                headers: stored.headers,
+                timestamp: stored.timestamp,
+              )
+            end
+            batch_bytes = Proto::RecordBatchV2.encode(selected, base_offset: base_offset)
           end
-
-          batch_bytes = Proto::RecordBatchV2.encode(selected, base_offset: base_offset)
           part_resps << Proto::FetchPartitionResponse.new(
             pr.partition,
             Proto::ERR_NONE,
@@ -295,12 +345,21 @@ private class MockKafkaBroker
     topic_resps = [] of Proto::OffsetCommitTopicResponse
 
     @mutex.synchronize do
-      req.topics.each do |tr|
-        part_resps = tr.partitions.map do |pr|
-          @committed[{req.group_id, tr.name, pr.partition_index}] = {pr.committed_offset, pr.committed_metadata}
-          Proto::OffsetCommitPartitionResponse.new(pr.partition_index, Proto::ERR_NONE)
+      if @require_find_coordinator && !@discovered_groups.includes?(req.group_id)
+        req.topics.each do |tr|
+          part_resps = tr.partitions.map do |pr|
+            Proto::OffsetCommitPartitionResponse.new(pr.partition_index, Proto::ERR_NOT_COORDINATOR)
+          end
+          topic_resps << Proto::OffsetCommitTopicResponse.new(tr.name, part_resps)
         end
-        topic_resps << Proto::OffsetCommitTopicResponse.new(tr.name, part_resps)
+      else
+        req.topics.each do |tr|
+          part_resps = tr.partitions.map do |pr|
+            @committed[{req.group_id, tr.name, pr.partition_index}] = {pr.committed_offset, pr.committed_metadata}
+            Proto::OffsetCommitPartitionResponse.new(pr.partition_index, Proto::ERR_NONE)
+          end
+          topic_resps << Proto::OffsetCommitTopicResponse.new(tr.name, part_resps)
+        end
       end
     end
 
@@ -311,6 +370,12 @@ private class MockKafkaBroker
     topic_resps = [] of Proto::OffsetFetchTopicResponse
 
     @mutex.synchronize do
+      if @require_find_coordinator && !@discovered_groups.includes?(req.group_id)
+        # Simulate real Redpanda OffsetFetch v1 before FindCoordinator: empty topics array
+        Proto::OffsetFetchResponse.new(topic_resps).encode(resp_io)
+        return
+      end
+
       req.topics.each do |tr|
         part_resps = tr.partition_indexes.map do |p_idx|
           if entry = @committed[{req.group_id, tr.name, p_idx}]?
@@ -324,6 +389,32 @@ private class MockKafkaBroker
     end
 
     Proto::OffsetFetchResponse.new(topic_resps).encode(resp_io)
+  end
+
+  private def handle_find_coordinator(req : Proto::FindCoordinatorRequest, resp_io : IO) : Nil
+    @mutex.synchronize do
+      @discovered_groups.add(req.key)
+    end
+    c_host = @coordinator_host || @host
+    c_port = @coordinator_port || @port
+    Proto::FindCoordinatorResponse.new(Proto::ERR_NONE, 0_i32, c_host, c_port).encode(resp_io)
+  end
+
+  private def handle_create_topics(req : Proto::CreateTopicsRequest, resp_io : IO) : Nil
+    topic_resps = [] of Proto::CreateTopicResponse
+    @mutex.synchronize do
+      req.topics.each do |t|
+        if @topics.has_key?(t.name)
+          topic_resps << Proto::CreateTopicResponse.new(t.name, Proto::ERR_TOPIC_ALREADY_EXISTS)
+        else
+          parts = {} of Int32 => Array(StoredRecord)
+          Math.max(t.num_partitions, 1).times { |p| parts[p] = [] of StoredRecord }
+          @topics[t.name] = parts
+          topic_resps << Proto::CreateTopicResponse.new(t.name, Proto::ERR_NONE)
+        end
+      end
+    end
+    Proto::CreateTopicsResponse.new(topic_resps).encode(resp_io)
   end
 end
 
@@ -850,6 +941,150 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           mv.rows.should eq([{"region" => "apac", "total" => 42.0}])
         ensure
           producer.close
+          broker.close
+        end
+      end
+    end
+  end
+
+  describe "Real-Broker Wire Protocol Regressions (Gzip, FindCoordinator, CreateTopics, acks=0, Control Batches)" do
+    it "encodes and decodes gzip-compressed RecordBatch v2 batches with CRC32C verification" do
+      recs = [
+        Querious::Kafka::KafkaRecord.new(
+          value: ("compressed-payload-" * 30) + "-0",
+          key: "gk0",
+          headers: [Querious::Kafka::KafkaHeader.new("codec", "gzip")],
+          timestamp: 1_700_000_001_000_i64,
+        ),
+        Querious::Kafka::KafkaRecord.new(
+          value: ("compressed-payload-" * 30) + "-1",
+          key: "gk1",
+          timestamp: 1_700_000_002_000_i64,
+        ),
+      ]
+
+      raw_encoded = Querious::Kafka::Protocol::RecordBatchV2.encode(recs, base_offset: 10_i64)
+      gzip_encoded = Querious::Kafka::Protocol::RecordBatchV2.encode(
+        recs,
+        base_offset: 10_i64,
+        attributes: Querious::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
+      )
+      gzip_encoded.size.should be < raw_encoded.size
+
+      decoded = Querious::Kafka::Protocol::RecordBatchV2.decode_all(gzip_encoded)
+      decoded.size.should eq(1)
+      decoded[0].compression_codec.should eq(Querious::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP)
+      decoded[0].control_batch?.should be_false
+      decoded[0].records.size.should eq(2)
+      String.new(decoded[0].records[0].key.not_nil!).should eq("gk0")
+      String.new(decoded[0].records[0].value.not_nil!).should eq(("compressed-payload-" * 30) + "-0")
+      decoded[0].records[0].headers[0].value_string.should eq("gzip")
+      String.new(decoded[0].records[1].value.not_nil!).should eq(("compressed-payload-" * 30) + "-1")
+
+      # Corrupting a byte inside compressed body must fail CRC32C check
+      bad = gzip_encoded.dup
+      bad[bad.size - 1] ^= 0xFF_u8
+      expect_raises(Querious::Kafka::CorruptBatchError) do
+        Querious::Kafka::Protocol::RecordBatchV2.decode_all(bad)
+      end
+    end
+
+    it "auto-discovers group coordinator on cold broker OffsetFetch/OffsetCommit and routes across brokers" do
+      coord_broker = MockKafkaBroker.new
+      bootstrap_broker = MockKafkaBroker.new(
+        require_find_coordinator: true,
+        coordinator_host: coord_broker.host,
+        coordinator_port: coord_broker.port,
+      )
+      client = Querious::Kafka::Client.new(bootstrap_broker.host, bootstrap_broker.port)
+
+      begin
+        # Cold broker returns empty topics on OffsetFetch v1 -> Client triggers FindCoordinator -> routes to coord_broker!
+        client.fetch_offset("cold-group", "events", 0).should eq(-1_i64)
+        client.commit_offset("cold-group", "events", 0, 42_i64, metadata: "ok")
+        client.fetch_offset("cold-group", "events", 0).should eq(42_i64)
+
+        # Also test cold commit_offset first (ERR_NOT_COORDINATOR -> FindCoordinator -> retry)
+        client.commit_offset("cold-commit-first", "events", 0, 99_i64)
+        client.fetch_offset("cold-commit-first", "events", 0).should eq(99_i64)
+      ensure
+        client.close
+        bootstrap_broker.close
+        coord_broker.close
+      end
+    end
+
+    it "supports CreateTopics (API Key 19), acks=0 one-way Produce without desync, and skipping control batches" do
+      with_checked_pool do |pool|
+        broker = MockKafkaBroker.new
+        client = Querious::Kafka::Client.new(broker.host, broker.port)
+
+        begin
+          # CreateTopics
+          client.create_topic("created_topic", num_partitions: 2, replication_factor: 1_i16)
+          expect_raises(Querious::Kafka::KafkaError) do
+            client.create_topic("created_topic", num_partitions: 2)
+          end
+          client.create_topic("created_topic", num_partitions: 2, ignore_already_exists: true)
+
+          meta = client.metadata(["created_topic"])
+          meta.topics[0].partitions.size.should eq(2)
+
+          # acks=0 fire-and-forget returns -1 and does not desync subsequent RPCs on same connection
+          client.produce(
+            "created_topic",
+            0,
+            [Querious::Kafka::KafkaRecord.new(value: %({"id":1}))],
+            acks: 0_i16,
+          ).should eq(-1_i64)
+
+          # Wait briefly for broker to ingest acks=0 frame, then verify normal RPC works cleanly
+          fetched = [] of Querious::Kafka::FetchedRecord
+          20.times do
+            fetched = client.fetch("created_topic", 0, 0_i64)
+            break unless fetched.empty?
+            sleep 5.milliseconds
+          end
+          fetched.size.should eq(1)
+          fetched[0].value_string.should eq(%({"id":1}))
+
+          # Inject a transactional control batch at offset 1, followed by a real JSON record at offset 2
+          broker.inject_control_record("created_topic", 0).should eq(1_i64)
+          client.produce(
+            "created_topic",
+            0,
+            [Querious::Kafka::KafkaRecord.new(value: %({"id":2}))],
+            compression: Querious::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
+          ).should eq(2_i64)
+
+          # Fetch starting at offset 1 (the control batch) must skip it and return offset 2
+          recs, hwm, next_off = client.fetch_partition_batch("created_topic", 0, 1_i64)
+          hwm.should eq(3_i64)
+          next_off.should eq(3_i64)
+          recs.map(&.offset).should eq([2_i64])
+
+          # KafkaSourceTable bounded scan must cleanly skip control batch and read both JSON rows
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          ])
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          session.register_table(
+            "ctrl_tbl",
+            Querious::Kafka::KafkaSourceTable.new(client: client, topic: "created_topic", schema: schema, bounded: true),
+          )
+          batches = session.collect(session.sql("SELECT id FROM ctrl_tbl ORDER BY id"))
+          ids = [] of Int64
+          begin
+            batches.each do |b|
+              c = b["id"].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |i| ids << c[i].not_nil! }
+            end
+          ensure
+            batches.each(&.release)
+          end
+          ids.should eq([1_i64, 2_i64])
+        ensure
+          client.close
           broker.close
         end
       end

@@ -415,7 +415,7 @@ module Querious
             break if fetch && emitted >= fetch
             break if stop_offset && current_offset >= stop_offset
 
-            records, _hwm = client.fetch_with_watermark(
+            records, _hwm, next_offset = client.fetch_partition_batch(
               topic,
               kafka_partition,
               current_offset,
@@ -427,6 +427,12 @@ module Querious
             break if @closed.get || sender.cancelled?
 
             if records.empty?
+              if next_offset > current_offset
+                # Advance past control batches (e.g. transaction commit/abort markers)
+                current_offset = stop_offset ? Math.min(next_offset, stop_offset) : next_offset
+                break if stop_offset && current_offset >= stop_offset
+                next
+              end
               break if stop_offset && current_offset >= stop_offset
               break unless sleep_interruptible(poll_interval)
               next

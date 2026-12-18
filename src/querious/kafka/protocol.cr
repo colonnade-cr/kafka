@@ -1,3 +1,4 @@
+require "compress/gzip"
 require "querious-connectors"
 
 module Querious
@@ -103,34 +104,44 @@ module Querious
     # Pure-Crystal Apache Kafka / Redpanda binary wire protocol codec.
     module Protocol
       # Kafka Protocol API Keys
-      PRODUCE       =  0_i16
-      FETCH         =  1_i16
-      LIST_OFFSETS  =  2_i16
-      METADATA      =  3_i16
-      OFFSET_COMMIT =  8_i16
-      OFFSET_FETCH  =  9_i16
-      API_VERSIONS  = 18_i16
+      PRODUCE          =  0_i16
+      FETCH            =  1_i16
+      LIST_OFFSETS     =  2_i16
+      METADATA         =  3_i16
+      OFFSET_COMMIT    =  8_i16
+      OFFSET_FETCH     =  9_i16
+      FIND_COORDINATOR = 10_i16
+      API_VERSIONS     = 18_i16
+      CREATE_TOPICS    = 19_i16
 
       # Default wire versions implemented by this codec
-      PRODUCE_VERSION       = 3_i16
-      FETCH_VERSION         = 4_i16
-      LIST_OFFSETS_VERSION  = 1_i16
-      METADATA_VERSION      = 1_i16
-      OFFSET_COMMIT_VERSION = 2_i16
-      OFFSET_FETCH_VERSION  = 1_i16
-      API_VERSIONS_VERSION  = 0_i16
+      PRODUCE_VERSION          = 3_i16
+      FETCH_VERSION            = 4_i16
+      LIST_OFFSETS_VERSION     = 1_i16
+      METADATA_VERSION         = 1_i16
+      OFFSET_COMMIT_VERSION    = 2_i16
+      OFFSET_FETCH_VERSION     = 1_i16
+      FIND_COORDINATOR_VERSION = 0_i16
+      API_VERSIONS_VERSION     = 0_i16
+      CREATE_TOPICS_VERSION    = 0_i16
 
       # Well-known ListOffsets special timestamps
       EARLIEST_TIMESTAMP = -2_i64
       LATEST_TIMESTAMP   = -1_i64
 
       # Well-known Kafka error codes
-      ERR_NONE                       =  0_i16
-      ERR_OFFSET_OUT_OF_RANGE        =  1_i16
-      ERR_CORRUPT_MESSAGE            =  2_i16
-      ERR_UNKNOWN_TOPIC_OR_PARTITION =  3_i16
-      ERR_INVALID_MESSAGE_SIZE       =  4_i16
-      ERR_UNKNOWN_SERVER_ERROR       = -1_i16
+      ERR_NONE                         =  0_i16
+      ERR_OFFSET_OUT_OF_RANGE          =  1_i16
+      ERR_CORRUPT_MESSAGE              =  2_i16
+      ERR_UNKNOWN_TOPIC_OR_PARTITION   =  3_i16
+      ERR_INVALID_MESSAGE_SIZE         =  4_i16
+      ERR_LEADER_NOT_AVAILABLE         =  5_i16
+      ERR_NOT_LEADER_OR_FOLLOWER       =  6_i16
+      ERR_COORDINATOR_LOAD_IN_PROGRESS = 14_i16
+      ERR_COORDINATOR_NOT_AVAILABLE    = 15_i16
+      ERR_NOT_COORDINATOR              = 16_i16
+      ERR_TOPIC_ALREADY_EXISTS         = 36_i16
+      ERR_UNKNOWN_SERVER_ERROR         = -1_i16
 
       MAX_FRAME_SIZE = 256 * 1024 * 1024
 
@@ -477,13 +488,24 @@ module Querious
           @records : Array(DecodedRecord),
         )
         end
+
+        def compression_codec : Int16
+          @attributes & 0x07_i16
+        end
+
+        def control_batch? : Bool
+          (@attributes & RecordBatchV2::CONTROL_BATCH_BIT) != 0_i16
+        end
       end
 
       module RecordBatchV2
         extend self
 
-        MAGIC          =   2_i8
-        MIN_BATCH_BODY = 49_i32 # leader_epoch(4) + magic(1) + crc(4) + attrs(2) + last_delta(4) + first_ts(8) + max_ts(8) + pid(8) + pepoch(2) + bseq(4) + count(4)
+        MAGIC             =   2_i8
+        MIN_BATCH_BODY    = 49_i32 # leader_epoch(4) + magic(1) + crc(4) + attrs(2) + last_delta(4) + first_ts(8) + max_ts(8) + pid(8) + pepoch(2) + bseq(4) + count(4)
+        COMPRESSION_NONE  =  0_i16
+        COMPRESSION_GZIP  =  1_i16
+        CONTROL_BATCH_BIT = 0x20_i16
 
         def encode(
           records : Array(KafkaRecord),
@@ -494,6 +516,11 @@ module Querious
           producer_epoch : Int16 = -1_i16,
           base_sequence : Int32 = -1_i32,
         ) : Bytes
+          compression = attributes & 0x07_i16
+          unless compression == COMPRESSION_NONE || compression == COMPRESSION_GZIP
+            raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec for encode: #{compression}")
+          end
+
           first_timestamp = records.empty? ? 0_i64 : records.first.timestamp
           max_timestamp = first_timestamp
           records.each do |rec|
@@ -511,6 +538,7 @@ module Querious
           Wire.write_i32(crc_body_io, base_sequence)
           Wire.write_i32(crc_body_io, records.size.to_i32)
 
+          records_dest = compression == COMPRESSION_GZIP ? IO::Memory.new : crc_body_io
           rec_io = IO::Memory.new
           records.each_with_index do |rec, idx|
             rec_io.clear
@@ -546,8 +574,14 @@ module Querious
             end
 
             rec_slice = rec_io.to_slice
-            Wire.write_varint(crc_body_io, rec_slice.size.to_i32)
-            crc_body_io.write(rec_slice)
+            Wire.write_varint(records_dest, rec_slice.size.to_i32)
+            records_dest.write(rec_slice)
+          end
+
+          if compression == COMPRESSION_GZIP
+            Compress::Gzip::Writer.open(crc_body_io) do |gz|
+              gz.write(records_dest.to_slice)
+            end
           end
 
           crc_body = crc_body_io.to_slice
@@ -607,9 +641,6 @@ module Querious
             bio = IO::Memory.new(crc_body, writable: false)
             attributes = Wire.read_i16(bio)
             compression = attributes & 0x07_i16
-            unless compression == 0_i16
-              raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec: #{compression}")
-            end
 
             last_offset_delta = Wire.read_i32(bio)
             first_timestamp = Wire.read_i64(bio)
@@ -621,68 +652,85 @@ module Querious
 
             raise ProtocolError.new("Negative records_count in RecordBatch v2: #{records_count}") if records_count < 0
 
+            records_io = case compression
+                         when COMPRESSION_NONE
+                           bio
+                         when COMPRESSION_GZIP
+                           compressed_slice = crc_body[bio.pos..]
+                           decompressed = begin
+                             Compress::Gzip::Reader.open(IO::Memory.new(compressed_slice, writable: false)) do |gz|
+                               gz.getb_to_end
+                             end
+                           rescue ex : Compress::Gzip::Error | IO::Error
+                             raise ProtocolError.new("Failed to decompress gzip RecordBatch v2: #{ex.message}")
+                           end
+                           IO::Memory.new(decompressed, writable: false)
+                         else
+                           raise ProtocolError.new("Unsupported Kafka RecordBatch v2 compression codec: #{compression}")
+                         end
+
             records = Array(DecodedRecord).new(records_count)
             records_count.times do
-              rec_len = Wire.read_varint(bio)
+              rec_len = Wire.read_varint(records_io)
               raise ProtocolError.new("Invalid RecordBatch v2 record length: #{rec_len}") if rec_len < 0
-              rec_start = bio.pos
+              rec_start = records_io.pos
 
-              _rec_attrs = Wire.read_i8(bio)
-              ts_delta = Wire.read_varlong(bio)
-              offset_delta = Wire.read_varint(bio)
+              _rec_attrs = Wire.read_i8(records_io)
+              ts_delta = Wire.read_varlong(records_io)
+              offset_delta = Wire.read_varint(records_io)
 
-              key_len = Wire.read_varint(bio)
+              key_len = Wire.read_varint(records_io)
               key : Bytes? = if key_len < 0
                 nil
               elsif key_len == 0
                 Bytes.empty
               else
                 kb = Bytes.new(key_len)
-                bio.read_fully(kb)
+                records_io.read_fully(kb)
                 kb
               end
 
-              val_len = Wire.read_varint(bio)
+              val_len = Wire.read_varint(records_io)
               val : Bytes? = if val_len < 0
                 nil
               elsif val_len == 0
                 Bytes.empty
               else
                 vb = Bytes.new(val_len)
-                bio.read_fully(vb)
+                records_io.read_fully(vb)
                 vb
               end
 
-              hdr_count = Wire.read_varint(bio)
+              hdr_count = Wire.read_varint(records_io)
               raise ProtocolError.new("Negative header count in RecordBatch v2: #{hdr_count}") if hdr_count < 0
               headers = Array(KafkaHeader).new(hdr_count)
               hdr_count.times do
-                hk_len = Wire.read_varint(bio)
+                hk_len = Wire.read_varint(records_io)
                 raise ProtocolError.new("Invalid negative header key length: #{hk_len}") if hk_len < 0
                 hk = if hk_len == 0
                        ""
                      else
                        hkb = Bytes.new(hk_len)
-                       bio.read_fully(hkb)
+                       records_io.read_fully(hkb)
                        String.new(hkb)
                      end
 
-                hv_len = Wire.read_varint(bio)
+                hv_len = Wire.read_varint(records_io)
                 hv : Bytes? = if hv_len < 0
                   nil
                 elsif hv_len == 0
                   Bytes.empty
                 else
                   hvb = Bytes.new(hv_len)
-                  bio.read_fully(hvb)
+                  records_io.read_fully(hvb)
                   hvb
                 end
                 headers << KafkaHeader.new(hk, hv)
               end
 
               # Advance to exact end of record in case trailing bytes exist
-              if (bio.pos - rec_start) < rec_len
-                bio.pos = rec_start + rec_len
+              if (records_io.pos - rec_start) < rec_len
+                records_io.pos = rec_start + rec_len
               end
 
               records << DecodedRecord.new(
@@ -1542,6 +1590,150 @@ module Querious
               )
             end
             OffsetFetchTopicResponse.new(name, parts)
+          end
+          new(topics)
+        end
+      end
+
+      # ------------------------------------------------------------------------
+      # FindCoordinator (API Key 10, v0)
+      # ------------------------------------------------------------------------
+
+      struct FindCoordinatorRequest
+        getter key : String
+
+        def initialize(@key : String)
+        end
+
+        def encode(io : IO) : Nil
+          Wire.write_string(io, @key)
+        end
+
+        def self.decode(io : IO) : self
+          new(Wire.read_string(io))
+        end
+      end
+
+      struct FindCoordinatorResponse
+        getter error_code : Int16
+        getter node_id : Int32
+        getter host : String
+        getter port : Int32
+
+        def initialize(@error_code : Int16, @node_id : Int32, @host : String, @port : Int32)
+        end
+
+        def encode(io : IO) : Nil
+          Wire.write_i16(io, @error_code)
+          Wire.write_i32(io, @node_id)
+          Wire.write_string(io, @host)
+          Wire.write_i32(io, @port)
+        end
+
+        def self.decode(io : IO) : self
+          new(
+            Wire.read_i16(io),
+            Wire.read_i32(io),
+            Wire.read_string(io),
+            Wire.read_i32(io),
+          )
+        end
+      end
+
+      # ------------------------------------------------------------------------
+      # CreateTopics (API Key 19, v0)
+      # ------------------------------------------------------------------------
+
+      struct CreateTopicRequest
+        getter name : String
+        getter num_partitions : Int32
+        getter replication_factor : Int16
+        getter configs : Hash(String, String?)
+
+        def initialize(
+          @name : String,
+          @num_partitions : Int32 = 1_i32,
+          @replication_factor : Int16 = 1_i16,
+          @configs : Hash(String, String?) = {} of String => String?,
+        )
+        end
+      end
+
+      struct CreateTopicsRequest
+        getter topics : Array(CreateTopicRequest)
+        getter timeout_ms : Int32
+
+        def initialize(@topics : Array(CreateTopicRequest), @timeout_ms : Int32 = 5_000_i32)
+        end
+
+        def encode(io : IO) : Nil
+          Wire.write_i32(io, @topics.size.to_i32)
+          @topics.each do |t|
+            Wire.write_string(io, t.name)
+            Wire.write_i32(io, t.num_partitions)
+            Wire.write_i16(io, t.replication_factor)
+            Wire.write_i32(io, 0_i32) # replica_assignment (broker-assigned)
+            Wire.write_i32(io, t.configs.size.to_i32)
+            t.configs.each do |k, v|
+              Wire.write_string(io, k)
+              Wire.write_nullable_string(io, v)
+            end
+          end
+          Wire.write_i32(io, @timeout_ms)
+        end
+
+        def self.decode(io : IO) : self
+          t_count = Wire.read_i32(io)
+          topics = Array(CreateTopicRequest).new(Math.max(t_count, 0)) do
+            name = Wire.read_string(io)
+            num_parts = Wire.read_i32(io)
+            repl_factor = Wire.read_i16(io)
+            assign_count = Wire.read_i32(io)
+            Math.max(assign_count, 0).times do
+              _part_idx = Wire.read_i32(io)
+              replicas_count = Wire.read_i32(io)
+              Math.max(replicas_count, 0).times { Wire.read_i32(io) }
+            end
+            cfg_count = Wire.read_i32(io)
+            configs = Hash(String, String?).new(initial_capacity: Math.max(cfg_count, 0))
+            Math.max(cfg_count, 0).times do
+              k = Wire.read_string(io)
+              v = Wire.read_nullable_string(io)
+              configs[k] = v
+            end
+            CreateTopicRequest.new(name, num_parts, repl_factor, configs)
+          end
+          timeout_ms = Wire.read_i32(io)
+          new(topics, timeout_ms)
+        end
+      end
+
+      struct CreateTopicResponse
+        getter name : String
+        getter error_code : Int16
+
+        def initialize(@name : String, @error_code : Int16)
+        end
+      end
+
+      struct CreateTopicsResponse
+        getter topics : Array(CreateTopicResponse)
+
+        def initialize(@topics : Array(CreateTopicResponse))
+        end
+
+        def encode(io : IO) : Nil
+          Wire.write_i32(io, @topics.size.to_i32)
+          @topics.each do |t|
+            Wire.write_string(io, t.name)
+            Wire.write_i16(io, t.error_code)
+          end
+        end
+
+        def self.decode(io : IO) : self
+          t_count = Wire.read_i32(io)
+          topics = Array(CreateTopicResponse).new(Math.max(t_count, 0)) do
+            CreateTopicResponse.new(Wire.read_string(io), Wire.read_i16(io))
           end
           new(topics)
         end
