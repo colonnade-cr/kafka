@@ -888,6 +888,8 @@ module Querious
           end
         end
 
+        MAX_DECOMPRESSED_BATCH_BYTES = 128 * 1024 * 1024
+
         def decode_all(bytes : Bytes) : Array(DecodedRecordBatch)
           batches = [] of DecodedRecordBatch
           return batches if bytes.empty?
@@ -951,9 +953,19 @@ module Querious
                               when COMPRESSION_GZIP
                                 compressed_slice = Bytes.new(bptr + 40, crc_body_len - 40)
                                 begin
-                                  out_io = IO::Memory.new(Math.max(256, compressed_slice.size * 4))
+                                  out_io = IO::Memory.new(Math.min(Math.max(256, compressed_slice.size * 4), 65_536))
+                                  chunk = Bytes.new(16_384)
+                                  total_decomp = 0_i64
                                   Compress::Gzip::Reader.open(IO::Memory.new(compressed_slice, writable: false)) do |gz|
-                                    IO.copy(gz, out_io)
+                                    loop do
+                                      n = gz.read(chunk)
+                                      break if n == 0
+                                      total_decomp += n.to_i64
+                                      if total_decomp > MAX_DECOMPRESSED_BATCH_BYTES.to_i64
+                                        raise ProtocolError.new("Decompressed Kafka gzip RecordBatch v2 exceeds limit #{MAX_DECOMPRESSED_BATCH_BYTES}")
+                                      end
+                                      out_io.write(chunk[0, n])
+                                    end
                                   end
                                   out_io.to_slice
                                 rescue ex : Compress::Gzip::Error | IO::Error
@@ -967,6 +979,10 @@ module Querious
             rlen = rec_buf.size
             rpos = 0
 
+            # Each Kafka v2 record requires at least 6 bytes (len, attrs, tsDelta, offDelta, keyLen, valLen, hdrCount).
+            if records_count.to_i64 * 6_i64 > rlen.to_i64
+              raise ProtocolError.new("Corrupt RecordBatch v2 records_count #{records_count} exceeds payload size #{rlen}")
+            end
             records = Array(DecodedRecord).new(records_count)
             last_hk : String? = nil
             last_single_hdr : Array(KafkaHeader)? = nil
@@ -1056,6 +1072,9 @@ module Querious
                             arr
                           end
                         else
+                          if hdr_count.to_i64 * 2_i64 > (rlen - rpos).to_i64
+                            raise ProtocolError.new("Corrupt RecordBatch v2 header count #{hdr_count} exceeds remaining bytes #{rlen - rpos}")
+                          end
                           hdrs = Array(KafkaHeader).new(hdr_count)
                           hdr_count.times do
                             hk_len, rpos = read_varint_ptr(rptr, rpos, rlen)
