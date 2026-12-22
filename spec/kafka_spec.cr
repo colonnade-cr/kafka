@@ -580,10 +580,10 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
         client = Querious::Kafka::Client.new(broker.host, broker.port)
 
         begin
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
           ])
 
           src_batch = Querious::Connectors::NdjsonCodec.parse_lines([
@@ -637,8 +637,8 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
             totals = [] of Float64
             begin
               batches.each do |b|
-                r_col = b["region"].as(Querious::Columnar::Utf8ViewArray)
-                t_col = b["total"].as(Querious::Columnar::Float64Array)
+                r_col = b["region"].as(Arrow::Utf8ViewArray)
+                t_col = b["total"].as(Arrow::Float64Array)
                 b.row_count.times do |i|
                   regions << r_col[i].not_nil!
                   totals << t_col[i].not_nil!
@@ -672,7 +672,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
             resumed_ids = [] of Int64
             begin
               resumed_batches.each do |b|
-                id_col = b["id"].as(Querious::Columnar::Int64Array)
+                id_col = b["id"].as(Arrow::Int64Array)
                 b.row_count.times { |i| resumed_ids << id_col[i].not_nil! }
               end
             ensure
@@ -698,9 +698,9 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
         producer = Querious::Kafka::Client.new(broker.host, broker.port)
 
         begin
-          tick_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("seq", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+          tick_schema = Arrow::Schema.new([
+            Arrow::Field.new("seq", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
           ])
 
           # Multi-partition bounded scan across partitions 0 and 1
@@ -727,7 +727,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           multi_batches = session.collect(session.sql("SELECT SUM(val) AS total FROM multi_ticks"))
           begin
             multi_batches.size.should eq(1)
-            multi_batches[0]["total"].as(Querious::Columnar::Int64Array)[0].should eq(100_i64)
+            multi_batches[0]["total"].as(Arrow::Int64Array)[0].should eq(100_i64)
           ensure
             multi_batches.each(&.release)
           end
@@ -759,7 +759,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           seqs = [] of Int64
           begin
             live_batches.each do |b|
-              s_col = b["seq"].as(Querious::Columnar::Int64Array)
+              s_col = b["seq"].as(Arrow::Int64Array)
               b.row_count.times { |i| seqs << s_col[i].not_nil! }
             end
           ensure
@@ -776,10 +776,10 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
   end
 
   describe "Debezium CDC over Kafka into SQL EMIT CHANGES + MaterializedView" do
-    orders_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+    orders_schema = Arrow::Schema.new([
+      Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
     ])
 
     it "streams Debezium c/r/u/d events from Kafka into SQL GROUP BY EMIT CHANGES and MaterializedView" do
@@ -926,8 +926,8 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           begin
             # Read first changelog batch, then cancel and close stream cleanly
             msg = stream.next_message
-            msg.is_a?(Querious::Columnar::RecordBatch).should be_true
-            batch = msg.as(Querious::Columnar::RecordBatch)
+            msg.is_a?(Arrow::RecordBatch).should be_true
+            batch = msg.as(Arrow::RecordBatch)
             begin
               mv.apply_batch(batch)
             ensure
@@ -1064,8 +1064,8 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           recs.map(&.offset).should eq([2_i64])
 
           # KafkaSourceTable bounded scan must cleanly skip control batch and read both JSON rows
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
           ])
           session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
           session.register_table(
@@ -1076,7 +1076,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           ids = [] of Int64
           begin
             batches.each do |b|
-              c = b["id"].as(Querious::Columnar::Int64Array)
+              c = b["id"].as(Arrow::Int64Array)
               b.row_count.times { |i| ids << c[i].not_nil! }
             end
           ensure

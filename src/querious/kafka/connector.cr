@@ -1,3 +1,4 @@
+require "sync"
 require "querious-connectors"
 require "./client"
 
@@ -17,7 +18,7 @@ module Querious
       getter port : Int32
       getter client : Client?
       getter topic : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter partitions : Array(Int32)
       getter format : Connectors::PayloadFormat
       getter start_offset : Int64?
@@ -35,7 +36,7 @@ module Querious
         @host : String,
         @port : Int32,
         @topic : String,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         partitions : Array(Int32) = [0],
         partition : Int32? = nil,
         @format : Connectors::PayloadFormat = Connectors::PayloadFormat::Json,
@@ -58,7 +59,7 @@ module Querious
       def initialize(
         client : Client,
         @topic : String,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         partitions : Array(Int32) = [0],
         partition : Int32? = nil,
         @format : Connectors::PayloadFormat = Connectors::PayloadFormat::Json,
@@ -117,8 +118,8 @@ module Querious
       getter port : Int32
       getter client : Client?
       getter topic : String
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter partitions : Array(Int32)
       getter format : Connectors::PayloadFormat
       getter start_offset : Int64?
@@ -138,7 +139,7 @@ module Querious
         @port : Int32,
         @client : Client?,
         @topic : String,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @partitions : Array(Int32) = [0],
         @format : Connectors::PayloadFormat = Connectors::PayloadFormat::Json,
         @start_offset : Int64? = nil,
@@ -218,14 +219,14 @@ module Querious
       end
 
       private class KafkaPartitionStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @channel : Channel(StreamMessage)
         @cancellation : CancellationToken
         @closed = Atomic(Bool).new(false)
         @stop_ch = Channel(Nil).new(1)
         @done = Channel(Nil).new(1)
-        @transport_mutex = Mutex.new
+        @transport_mutex = Sync::Mutex.new
         @owned_client : Client? = nil
 
         def initialize(
@@ -234,7 +235,7 @@ module Querious
           shared_client : Client?,
           topic : String,
           kafka_partition : Int32,
-          @schema : Columnar::Schema,
+          @schema : Arrow::Schema,
           format : Connectors::PayloadFormat,
           start_offset : Int64?,
           end_offset : Int64?,
@@ -324,7 +325,7 @@ module Querious
 
         private def drain_channel : Nil
           while (queued = @channel.receive?)
-            queued.release if queued.is_a?(Columnar::RecordBatch)
+            queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
 
@@ -378,7 +379,7 @@ module Querious
           client_id : String,
           fetch : Int64?,
           sender : StreamSender,
-          pool : Columnar::MemoryPool,
+          pool : Arrow::MemoryPool,
         ) : Nil
           client = if shared = shared_client
                      shared
@@ -614,7 +615,7 @@ module Querious
       end
 
       private def build_record(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         row : Int32,
         key_col_idx : Int32?,
         timestamp_ms : Int64,
@@ -624,21 +625,21 @@ module Querious
         KafkaRecord.new(value: json.to_slice.dup, key: key_bytes, timestamp: timestamp_ms)
       end
 
-      private def extract_key_bytes(col : Columnar::ColumnArray, row : Int32) : Bytes?
+      private def extract_key_bytes(col : Arrow::ColumnArray, row : Int32) : Bytes?
         return nil if col.null?(row)
         case col
-        when Columnar::Utf8ViewArray then col.raw_bytes(row).dup
-        when Columnar::Int8Array     then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::Int16Array    then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::Int32Array    then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::Int64Array    then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::UInt8Array    then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::UInt16Array   then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::UInt32Array   then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::UInt64Array   then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::Float32Array  then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::Float64Array  then col.raw_value(row).to_s.to_slice.dup
-        when Columnar::BooleanArray  then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::Utf8ViewArray then col.raw_bytes(row).dup
+        when Arrow::Int8Array     then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::Int16Array    then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::Int32Array    then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::Int64Array    then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::UInt8Array    then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::UInt16Array   then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::UInt32Array   then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::UInt64Array   then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::Float32Array  then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::Float64Array  then col.raw_value(row).to_s.to_slice.dup
+        when Arrow::BooleanArray  then col.raw_value(row).to_s.to_slice.dup
         else
           nil
         end

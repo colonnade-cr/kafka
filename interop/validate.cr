@@ -107,8 +107,8 @@ def wait_for_kafka_ready(host : String, port : Int32, timeout : Time::Span = 60.
   raise "Timed out waiting for Kafka broker at #{host}:#{port} (last error: #{last_err})"
 end
 
-def with_checked_pool(runner : ValidationRunner, & : Querious::Columnar::MemoryPool ->) : Nil
-  pool = Querious::Columnar::MemoryPool.new
+def with_checked_pool(runner : ValidationRunner, & : Arrow::MemoryPool ->) : Nil
+  pool = Arrow::MemoryPool.new
   begin
     yield pool
     runner.assert_eq(pool.used_bytes, 0_i64, "MemoryPool leaked bytes")
@@ -336,10 +336,10 @@ begin
         client.create_topic(live_topic, num_partitions: 1)
         client.create_topic(cdc_topic, num_partitions: 1)
 
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
 
         src_batch = Querious::Connectors::NdjsonCodec.parse_lines([
@@ -383,8 +383,8 @@ begin
           totals = [] of Float64
           begin
             batches.each do |b|
-              r_col = b["region"].as(Querious::Columnar::Utf8ViewArray)
-              t_col = b["total"].as(Querious::Columnar::Float64Array)
+              r_col = b["region"].as(Arrow::Utf8ViewArray)
+              t_col = b["total"].as(Arrow::Float64Array)
               b.row_count.times do |i|
                 regions << r_col[i].not_nil!
                 totals << t_col[i].not_nil!
@@ -414,7 +414,7 @@ begin
           r_ids = [] of Int64
           begin
             r_batches.each do |b|
-              id_c = b["id"].as(Querious::Columnar::Int64Array)
+              id_c = b["id"].as(Arrow::Int64Array)
               b.row_count.times { |i| r_ids << id_c[i].not_nil! }
             end
           ensure
@@ -424,9 +424,9 @@ begin
           runner.assert_eq(client.fetch_offset(grp, sales_topic, 0), 4_i64, "auto-committed offset after resume")
 
           # Multi-partition bounded scan
-          tick_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("seq", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+          tick_schema = Arrow::Schema.new([
+            Arrow::Field.new("seq", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
           ])
           client.produce(multi_topic, 0, [
             Querious::Kafka::KafkaRecord.new(value: %({"seq":1,"val":10})),
@@ -449,7 +449,7 @@ begin
           )
           mbatches = session.collect(session.sql("SELECT SUM(val) AS total FROM redpanda_multi"))
           begin
-            runner.assert_eq(mbatches[0]["total"].as(Querious::Columnar::Int64Array)[0], 100_i64, "multi-partition SUM")
+            runner.assert_eq(mbatches[0]["total"].as(Arrow::Int64Array)[0], 100_i64, "multi-partition SUM")
           ensure
             mbatches.each(&.release)
           end
@@ -484,7 +484,7 @@ begin
           lseqs = [] of Int64
           begin
             lbatches.each do |b|
-              sc = b["seq"].as(Querious::Columnar::Int64Array)
+              sc = b["seq"].as(Arrow::Int64Array)
               b.row_count.times { |i| lseqs << sc[i].not_nil! }
             end
           ensure
