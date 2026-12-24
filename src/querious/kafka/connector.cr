@@ -11,6 +11,18 @@ module Querious
     # (`Connectors::PayloadFormat::DebeziumCdc`, emitting `ChangelogOp` batches directly
     # into SQL `EMIT CHANGES` queries and `Querious::MaterializedView`), plus optional
     # consumer-group offset tracking and commits.
+    #
+    # ```
+    # source = Querious::Kafka::KafkaSourceTable.new(
+    #   host: "127.0.0.1",
+    #   port: 9092,
+    #   topic: "events",
+    #   schema: schema,
+    #   partitions: [0, 1],
+    #   group_id: "analytics-cg",
+    # )
+    # session.register_table("events", source)
+    # ```
     class KafkaSourceTable
       include TableProvider
 
@@ -530,6 +542,12 @@ module Querious
     # Consumes any `RecordBatchStream`, serializes each row to JSON via
     # `Connectors::NdjsonCodec.row_to_json`, produces Kafka RecordBatch v2 batches
     # to `(topic, partition)`, and deterministically releases every `RecordBatch`.
+    #
+    # ```
+    # client = Querious::Kafka::Client.new("127.0.0.1", 9092)
+    # sink = Querious::Kafka::KafkaSink.new(client, "orders-out", key_column: "order_id")
+    # written = sink.write_stream(session.execute_stream(session.sql("SELECT order_id, amount FROM orders")))
+    # ```
     class KafkaSink
       getter client : Client
       getter topic : String
@@ -547,6 +565,8 @@ module Querious
         raise ArgumentError.new("max_batch_records must be >= 1") if @max_batch_records < 1
       end
 
+      # Drains `stream`, producing JSON-encoded records to `#topic` and returning
+      # the total number of rows written. Every consumed `RecordBatch` is released.
       def write_stream(stream : RecordBatchStream) : Int64
         written = 0_i64
         key_col_idx : Int32? = nil
@@ -597,6 +617,7 @@ module Querious
         written
       end
 
+      # Convenience class-level wrapper constructing a `KafkaSink` and invoking `#write_stream`.
       def self.write_stream(
         stream : RecordBatchStream,
         client : Client,
