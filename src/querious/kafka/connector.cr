@@ -26,21 +26,37 @@ module Querious
     class KafkaSourceTable
       include TableProvider
 
+      # Kafka broker hostname.
       getter host : String
+      # Kafka broker TCP port.
       getter port : Int32
+      # Optional shared thread-safe `Client` reused across scans instead of opening per-scan connections.
       getter client : Client?
+      # Kafka topic name read by this table provider.
       getter topic : String
+      # Target Arrow schema for decoded Kafka record values.
       getter schema : Arrow::Schema
+      # Kafka partition IDs scanned in parallel (one Querious partition per entry).
       getter partitions : Array(Int32)
+      # Payload encoding format (`PayloadFormat::Json` or `PayloadFormat::DebeziumCdc`).
       getter format : Connectors::PayloadFormat
+      # Optional starting offset (or `Protocol::EARLIEST_TIMESTAMP` / `Protocol::LATEST_TIMESTAMP`).
       getter start_offset : Int64?
+      # Optional exclusive ending offset that turns this scan into a bounded range read.
       getter end_offset : Int64?
+      # Returns `true` when scans stop at the high-watermark offset captured at execution start.
       getter? bounded : Bool
+      # Optional consumer group ID used to load and commit partition offsets.
       getter group_id : String?
+      # Returns `true` when fetched offsets are automatically committed to `#group_id`.
       getter? auto_commit : Bool
+      # Maximum bytes requested per Kafka partition fetch call.
       getter max_bytes : Int32
+      # Maximum server wait time in milliseconds per Kafka fetch request.
       getter fetch_max_wait_ms : Int32
+      # Delay between poll iterations when no new records are available.
       getter poll_interval : Time::Span
+      # Client identifier sent in Kafka wire protocol request headers.
       getter client_id : String
 
       # Creates a `KafkaSourceTable` that opens dedicated broker connection(s) per scan.
@@ -68,6 +84,16 @@ module Querious
       end
 
       # Creates a `KafkaSourceTable` backed by an existing thread-safe `Kafka::Client`.
+      #
+      # ```
+      # client = Querious::Kafka::Client.new("127.0.0.1", 9092)
+      # table = Querious::Kafka::KafkaSourceTable.new(
+      #   client: client,
+      #   topic: "orders",
+      #   schema: schema,
+      #   bounded: true,
+      # )
+      # ```
       def initialize(
         client : Client,
         @topic : String,
@@ -92,10 +118,14 @@ module Querious
         raise ArgumentError.new("partitions cannot be empty") if @partitions.empty?
       end
 
+      # Returns `Boundedness::Bounded` when `#bounded?` is `true` or `#end_offset` is set,
+      # and `Boundedness::Unbounded` for continuous streaming consumption.
       def boundedness : Boundedness
         (@bounded || !@end_offset.nil?) ? Boundedness::Bounded : Boundedness::Unbounded
       end
 
+      # Produces a `KafkaScanExec` physical plan with optional column `projection`
+      # and per-partition row-count `fetch` limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -125,27 +155,66 @@ module Querious
     end
 
     # Physical scan operator for `KafkaSourceTable`.
+    #
+    # Maps each configured Kafka partition in `#partitions` to a Querious
+    # execution partition, streaming decoded `Arrow::RecordBatch`es with
+    # optional consumer-group offset commits, column projection, and row-limit
+    # pushdown.
+    #
+    # ```
+    # exec = Querious::Kafka::KafkaScanExec.new(
+    #   host: "127.0.0.1",
+    #   port: 9092,
+    #   client: nil,
+    #   topic: "orders",
+    #   full_schema: schema,
+    #   partitions: [0],
+    #   bounded: true,
+    # )
+    # stream = exec.execute(0, Querious::TaskContext.new)
+    # stream.close
+    # ```
     class KafkaScanExec < ExecutionPlan
+      # Kafka broker hostname.
       getter host : String
+      # Kafka broker TCP port.
       getter port : Int32
+      # Optional shared thread-safe `Client` reused across partition streams.
       getter client : Client?
+      # Kafka topic name being scanned.
       getter topic : String
+      # Unprojected source schema prior to applying `#projection`.
       getter full_schema : Arrow::Schema
+      # Output Arrow schema emitted by this scan (projected if `#projection` is set).
       getter schema : Arrow::Schema
+      # Kafka partition IDs mapped 1:1 to Querious output partitions.
       getter partitions : Array(Int32)
+      # Payload encoding format used to decode Kafka record values.
       getter format : Connectors::PayloadFormat
+      # Optional starting offset (or earliest/latest sentinel timestamp).
       getter start_offset : Int64?
+      # Optional exclusive ending offset for bounded partition reads.
       getter end_offset : Int64?
+      # Returns `true` when scans stop at the partition high-watermark offset.
       getter? bounded : Bool
+      # Optional consumer group ID for offset fetch and commit operations.
       getter group_id : String?
+      # Returns `true` when consumed offsets are committed automatically to `#group_id`.
       getter? auto_commit : Bool
+      # Maximum bytes requested per Kafka fetch call.
       getter max_bytes : Int32
+      # Maximum broker wait time in milliseconds per Kafka fetch request.
       getter fetch_max_wait_ms : Int32
+      # Delay between empty poll iterations.
       getter poll_interval : Time::Span
+      # Client identifier sent in Kafka wire protocol headers.
       getter client_id : String
+      # Optional column projection indices applied to `#full_schema`.
       getter projection : Array(Int32)?
+      # Optional maximum row count pushed down from a `LIMIT` clause.
       getter fetch : Int64?
 
+      # Creates a physical Kafka scan operator over `topic` and `partitions`.
       def initialize(
         @host : String,
         @port : Int32,
@@ -173,18 +242,24 @@ module Querious
                   end
       end
 
+      # Returns `Partitioning::Unknown` with partition count equal to `#partitions.size`.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(@partitions.size)
       end
 
+      # Returns `Boundedness::Bounded` when `#bounded?`, `#end_offset`, or `#fetch` is set;
+      # otherwise returns `Boundedness::Unbounded`.
       def boundedness : Boundedness
         (@bounded || !@end_offset.nil? || !@fetch.nil?) ? Boundedness::Bounded : Boundedness::Unbounded
       end
 
+      # Returns an empty array because `KafkaScanExec` is a leaf scan operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Starts fetching records for `partitions[partition]` in the background and
+      # returns a `RecordBatchStream` emitting decoded batches.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         unless partition >= 0 && partition < @partitions.size
           raise ArgumentError.new("KafkaScanExec has #{@partitions.size} partition(s), got #{partition}")
@@ -213,6 +288,7 @@ module Querious
         )
       end
 
+      # Formats a human-readable plan description for `EXPLAIN` output.
       def describe(io : IO, indent : Int32 = 0) : Nil
         mode = boundedness.bounded? ? "bounded" : "unbounded"
         parts = [
@@ -549,12 +625,18 @@ module Querious
     # written = sink.write_stream(session.execute_stream(session.sql("SELECT order_id, amount FROM orders")))
     # ```
     class KafkaSink
+      # Underlying Kafka client used to produce record batches.
       getter client : Client
+      # Destination Kafka topic name.
       getter topic : String
+      # Destination Kafka partition ID.
       getter partition : Int32
+      # Maximum number of records buffered per Kafka produce request.
       getter max_batch_records : Int32
+      # Optional column name whose row values are serialized as Kafka record keys.
       getter key_column : String?
 
+      # Creates a `KafkaSink` targeting `topic` and `partition` via `client`.
       def initialize(
         @client : Client,
         @topic : String,
@@ -618,6 +700,15 @@ module Querious
       end
 
       # Convenience class-level wrapper constructing a `KafkaSink` and invoking `#write_stream`.
+      #
+      # ```
+      # written = Querious::Kafka::KafkaSink.write_stream(
+      #   session.execute_stream(session.sql("SELECT order_id, amount FROM orders")),
+      #   client,
+      #   "orders-out",
+      #   key_column: "order_id",
+      # )
+      # ```
       def self.write_stream(
         stream : RecordBatchStream,
         client : Client,
