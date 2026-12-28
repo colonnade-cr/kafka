@@ -1,22 +1,22 @@
 require "kafka"
-require "querious-connectors"
+require "colonnade-connectors"
 
-module Querious
+module Colonnade
   # Pure-Crystal Apache Kafka / Redpanda wire protocol client (re-exported from
   # `Qard/kafka.cr`), streaming/bounded `KafkaSourceTable`, and batched
-  # `KafkaSink` for Querious.
+  # `KafkaSink` for Colonnade.
   #
   # ```
-  # require "querious-kafka"
+  # require "colonnade-kafka"
   #
   # schema = Arrow::Schema.new([
   #   Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
   #   Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
   # ])
-  # session = Querious::Session.new
+  # session = Colonnade::Session.new
   # session.register_table(
   #   "orders",
-  #   Querious::Kafka::KafkaSourceTable.new(
+  #   Colonnade::Kafka::KafkaSourceTable.new(
   #     host: "127.0.0.1",
   #     port: 9092,
   #     topic: "orders",

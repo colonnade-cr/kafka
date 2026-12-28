@@ -1,8 +1,8 @@
 require "json"
-require "../src/querious-kafka"
+require "../src/colonnade-kafka"
 
 module KafkaBench
-  alias RB = Querious::Kafka::Protocol::RecordBatchV2
+  alias RB = Colonnade::Kafka::Protocol::RecordBatchV2
 
   struct BenchResult
     include JSON::Serializable
@@ -102,13 +102,13 @@ module KafkaBench
     recs_per_batch = 1_000
     base_ts = 1_700_000_000_000_i64
     regions = ["us-east", "us-west", "eu-west", "ap-south"]
-    hdr = [Querious::Kafka::KafkaHeader.new("content-type", "application/json")]
+    hdr = [Colonnade::Kafka::KafkaHeader.new("content-type", "application/json")]
 
-    record_batches = Array(Array(Querious::Kafka::KafkaRecord)).new(num_batches) do |b_idx|
+    record_batches = Array(Array(Colonnade::Kafka::KafkaRecord)).new(num_batches) do |b_idx|
       base = b_idx * recs_per_batch
-      Array(Querious::Kafka::KafkaRecord).new(recs_per_batch) do |i|
+      Array(Colonnade::Kafka::KafkaRecord).new(recs_per_batch) do |i|
         id = base + i
-        Querious::Kafka::KafkaRecord.new(
+        Colonnade::Kafka::KafkaRecord.new(
           value: %({"id":#{id},"region":"#{regions[id & 3]}","amount":#{(id % 500) * 1.25},"ok":true}),
           key: "k-#{id & 255}",
           headers: hdr,
@@ -148,7 +148,7 @@ module KafkaBench
 
     raise "unreachable" if sink == 0_i64
 
-    report = BenchReport.new("querious-kafka", results)
+    report = BenchReport.new("colonnade-kafka", results)
     if json_mode
       puts report.to_json
     else

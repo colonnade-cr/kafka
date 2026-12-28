@@ -1,19 +1,19 @@
 require "sync"
-require "querious-connectors"
+require "colonnade-connectors"
 require "./client"
 
-module Querious
+module Colonnade
   module Kafka
     # Streaming or bounded `TableProvider` reading from one or more Kafka / Redpanda
-    # topic partitions using the pure-Crystal `Querious::Kafka::Client`.
+    # topic partitions using the pure-Crystal `Colonnade::Kafka::Client`.
     #
     # Supports both plain JSON (`Connectors::PayloadFormat::Json`) and Debezium CDC
     # (`Connectors::PayloadFormat::DebeziumCdc`, emitting `ChangelogOp` batches directly
-    # into SQL `EMIT CHANGES` queries and `Querious::MaterializedView`), plus optional
+    # into SQL `EMIT CHANGES` queries and `Colonnade::MaterializedView`), plus optional
     # consumer-group offset tracking and commits.
     #
     # ```
-    # source = Querious::Kafka::KafkaSourceTable.new(
+    # source = Colonnade::Kafka::KafkaSourceTable.new(
     #   host: "127.0.0.1",
     #   port: 9092,
     #   topic: "events",
@@ -36,7 +36,7 @@ module Querious
       getter topic : String
       # Target Arrow schema for decoded Kafka record values.
       getter schema : Arrow::Schema
-      # Kafka partition IDs scanned in parallel (one Querious partition per entry).
+      # Kafka partition IDs scanned in parallel (one Colonnade partition per entry).
       getter partitions : Array(Int32)
       # Payload encoding format (`PayloadFormat::Json` or `PayloadFormat::DebeziumCdc`).
       getter format : Connectors::PayloadFormat
@@ -76,7 +76,7 @@ module Querious
         @max_bytes : Int32 = 1_048_576_i32,
         @fetch_max_wait_ms : Int32 = 50_i32,
         @poll_interval : Time::Span = 10.milliseconds,
-        @client_id : String = "querious-kafka",
+        @client_id : String = "colonnade-kafka",
       )
         @client = nil
         @partitions = partition ? [partition] : partitions
@@ -86,8 +86,8 @@ module Querious
       # Creates a `KafkaSourceTable` backed by an existing thread-safe `Kafka::Client`.
       #
       # ```
-      # client = Querious::Kafka::Client.new("127.0.0.1", 9092)
-      # table = Querious::Kafka::KafkaSourceTable.new(
+      # client = Colonnade::Kafka::Client.new("127.0.0.1", 9092)
+      # table = Colonnade::Kafka::KafkaSourceTable.new(
       #   client: client,
       #   topic: "orders",
       #   schema: schema,
@@ -156,13 +156,13 @@ module Querious
 
     # Physical scan operator for `KafkaSourceTable`.
     #
-    # Maps each configured Kafka partition in `#partitions` to a Querious
+    # Maps each configured Kafka partition in `#partitions` to a Colonnade
     # execution partition, streaming decoded `Arrow::RecordBatch`es with
     # optional consumer-group offset commits, column projection, and row-limit
     # pushdown.
     #
     # ```
-    # exec = Querious::Kafka::KafkaScanExec.new(
+    # exec = Colonnade::Kafka::KafkaScanExec.new(
     #   host: "127.0.0.1",
     #   port: 9092,
     #   client: nil,
@@ -171,7 +171,7 @@ module Querious
     #   partitions: [0],
     #   bounded: true,
     # )
-    # stream = exec.execute(0, Querious::TaskContext.new)
+    # stream = exec.execute(0, Colonnade::TaskContext.new)
     # stream.close
     # ```
     class KafkaScanExec < ExecutionPlan
@@ -187,7 +187,7 @@ module Querious
       getter full_schema : Arrow::Schema
       # Output Arrow schema emitted by this scan (projected if `#projection` is set).
       getter schema : Arrow::Schema
-      # Kafka partition IDs mapped 1:1 to Querious output partitions.
+      # Kafka partition IDs mapped 1:1 to Colonnade output partitions.
       getter partitions : Array(Int32)
       # Payload encoding format used to decode Kafka record values.
       getter format : Connectors::PayloadFormat
@@ -231,7 +231,7 @@ module Querious
         @max_bytes : Int32 = 1_048_576_i32,
         @fetch_max_wait_ms : Int32 = 50_i32,
         @poll_interval : Time::Span = 10.milliseconds,
-        @client_id : String = "querious-kafka",
+        @client_id : String = "colonnade-kafka",
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
       )
@@ -620,8 +620,8 @@ module Querious
     # to `(topic, partition)`, and deterministically releases every `RecordBatch`.
     #
     # ```
-    # client = Querious::Kafka::Client.new("127.0.0.1", 9092)
-    # sink = Querious::Kafka::KafkaSink.new(client, "orders-out", key_column: "order_id")
+    # client = Colonnade::Kafka::Client.new("127.0.0.1", 9092)
+    # sink = Colonnade::Kafka::KafkaSink.new(client, "orders-out", key_column: "order_id")
     # written = sink.write_stream(session.execute_stream(session.sql("SELECT order_id, amount FROM orders")))
     # ```
     class KafkaSink
@@ -702,7 +702,7 @@ module Querious
       # Convenience class-level wrapper constructing a `KafkaSink` and invoking `#write_stream`.
       #
       # ```
-      # written = Querious::Kafka::KafkaSink.write_stream(
+      # written = Colonnade::Kafka::KafkaSink.write_stream(
       #   session.execute_stream(session.sql("SELECT order_id, amount FROM orders")),
       #   client,
       #   "orders-out",

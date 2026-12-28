@@ -5,14 +5,14 @@ require "./spec_helper"
 # protocol over TCP (`ApiVersions`, `Metadata`, `Produce`, `Fetch`, `ListOffsets`,
 # `OffsetCommit`, `OffsetFetch`) with RecordBatch v2 CRC32C verification.
 private class MockKafkaBroker
-  alias Proto = Querious::Kafka::Protocol
+  alias Proto = Colonnade::Kafka::Protocol
 
   struct StoredRecord
     getter offset : Int64
     getter timestamp : Int64
     getter key : Bytes?
     getter value : Bytes?
-    getter headers : Array(Querious::Kafka::KafkaHeader)
+    getter headers : Array(Colonnade::Kafka::KafkaHeader)
 
     def initialize(@offset, @timestamp, @key, @value, @headers)
     end
@@ -51,7 +51,7 @@ private class MockKafkaBroker
       parts = (@topics[topic] ||= {} of Int32 => Array(StoredRecord))
       log = (parts[partition] ||= [] of StoredRecord)
       off = log.size.to_i64
-      log << StoredRecord.new(off, Time.utc.to_unix_ms, Bytes[0_u8, 0_u8, 0_u8, 1_u8], Bytes[0_u8, 0_u8, 0_u8, 0_u8], [] of Querious::Kafka::KafkaHeader)
+      log << StoredRecord.new(off, Time.utc.to_unix_ms, Bytes[0_u8, 0_u8, 0_u8, 1_u8], Bytes[0_u8, 0_u8, 0_u8, 0_u8], [] of Colonnade::Kafka::KafkaHeader)
       (@control_offsets[{topic, partition}] ||= Set(Int64).new).add(off)
       off
     end
@@ -92,48 +92,48 @@ private class MockKafkaBroker
   private def handle_client(sock : TCPSocket) : Nil
     loop do
       break if @closed.get
-      frame = Querious::Kafka::Protocol::Wire.read_frame(sock)
+      frame = Colonnade::Kafka::Protocol::Wire.read_frame(sock)
       req_io = IO::Memory.new(frame, writable: false)
-      hdr = Querious::Kafka::Protocol::RequestHeader.decode(req_io)
+      hdr = Colonnade::Kafka::Protocol::RequestHeader.decode(req_io)
 
       resp_io = IO::Memory.new
-      Querious::Kafka::Protocol::ResponseHeader.new(hdr.correlation_id).encode(resp_io)
+      Colonnade::Kafka::Protocol::ResponseHeader.new(hdr.correlation_id).encode(resp_io)
 
       case hdr.api_key
-      when Querious::Kafka::Protocol::API_VERSIONS
+      when Colonnade::Kafka::Protocol::API_VERSIONS
         handle_api_versions(resp_io)
-      when Querious::Kafka::Protocol::METADATA
-        req = Querious::Kafka::Protocol::MetadataRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::METADATA
+        req = Colonnade::Kafka::Protocol::MetadataRequest.decode(req_io)
         handle_metadata(req, resp_io)
-      when Querious::Kafka::Protocol::PRODUCE
-        req = Querious::Kafka::Protocol::ProduceRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::PRODUCE
+        req = Colonnade::Kafka::Protocol::ProduceRequest.decode(req_io)
         handle_produce(req, resp_io)
         next if req.acks == 0_i16
-      when Querious::Kafka::Protocol::FETCH
-        req = Querious::Kafka::Protocol::FetchRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::FETCH
+        req = Colonnade::Kafka::Protocol::FetchRequest.decode(req_io)
         handle_fetch(req, resp_io)
-      when Querious::Kafka::Protocol::LIST_OFFSETS
-        req = Querious::Kafka::Protocol::ListOffsetsRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::LIST_OFFSETS
+        req = Colonnade::Kafka::Protocol::ListOffsetsRequest.decode(req_io)
         handle_list_offsets(req, resp_io)
-      when Querious::Kafka::Protocol::OFFSET_COMMIT
-        req = Querious::Kafka::Protocol::OffsetCommitRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::OFFSET_COMMIT
+        req = Colonnade::Kafka::Protocol::OffsetCommitRequest.decode(req_io)
         handle_offset_commit(req, resp_io)
-      when Querious::Kafka::Protocol::OFFSET_FETCH
-        req = Querious::Kafka::Protocol::OffsetFetchRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::OFFSET_FETCH
+        req = Colonnade::Kafka::Protocol::OffsetFetchRequest.decode(req_io)
         handle_offset_fetch(req, resp_io)
-      when Querious::Kafka::Protocol::FIND_COORDINATOR
-        req = Querious::Kafka::Protocol::FindCoordinatorRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::FIND_COORDINATOR
+        req = Colonnade::Kafka::Protocol::FindCoordinatorRequest.decode(req_io)
         handle_find_coordinator(req, resp_io)
-      when Querious::Kafka::Protocol::CREATE_TOPICS
-        req = Querious::Kafka::Protocol::CreateTopicsRequest.decode(req_io)
+      when Colonnade::Kafka::Protocol::CREATE_TOPICS
+        req = Colonnade::Kafka::Protocol::CreateTopicsRequest.decode(req_io)
         handle_create_topics(req, resp_io)
       else
-        raise Querious::Kafka::ProtocolError.new("Unsupported API key: #{hdr.api_key}")
+        raise Colonnade::Kafka::ProtocolError.new("Unsupported API key: #{hdr.api_key}")
       end
 
-      Querious::Kafka::Protocol::Wire.write_frame(sock, resp_io.to_slice)
+      Colonnade::Kafka::Protocol::Wire.write_frame(sock, resp_io.to_slice)
     end
-  rescue IO::Error | Socket::Error | Querious::Kafka::ProtocolError
+  rescue IO::Error | Socket::Error | Colonnade::Kafka::ProtocolError
   ensure
     sock.close rescue nil
   end
@@ -197,7 +197,7 @@ private class MockKafkaBroker
             assigned_base
           end
           part_resps << Proto::ProducePartitionResponse.new(pd.index, Proto::ERR_NONE, base_offset, -1_i64)
-        rescue Querious::Kafka::CorruptBatchError
+        rescue Colonnade::Kafka::CorruptBatchError
           part_resps << Proto::ProducePartitionResponse.new(pd.index, Proto::ERR_CORRUPT_MESSAGE, -1_i64, -1_i64)
         end
       end
@@ -272,7 +272,7 @@ private class MockKafkaBroker
               break if out_io.pos > 0 && (approx_bytes + rec_est) > pr.partition_max_bytes
               approx_bytes += rec_est
               attrs = ctrl_set.includes?(stored.offset) ? Proto::RecordBatchV2::CONTROL_BATCH_BIT : 0_i16
-              rec = Querious::Kafka::KafkaRecord.new(
+              rec = Colonnade::Kafka::KafkaRecord.new(
                 value: stored.value,
                 key: stored.key,
                 headers: stored.headers,
@@ -282,7 +282,7 @@ private class MockKafkaBroker
             end
             batch_bytes = out_io.to_slice.dup
           else
-            selected = [] of Querious::Kafka::KafkaRecord
+            selected = [] of Colonnade::Kafka::KafkaRecord
             approx_bytes = 64
             base_offset = log[start_idx].offset
             (start_idx...log.size).each do |i|
@@ -290,7 +290,7 @@ private class MockKafkaBroker
               rec_est = 32 + (stored.key.try(&.size) || 0) + (stored.value.try(&.size) || 0)
               break if !selected.empty? && (approx_bytes + rec_est) > pr.partition_max_bytes
               approx_bytes += rec_est
-              selected << Querious::Kafka::KafkaRecord.new(
+              selected << Colonnade::Kafka::KafkaRecord.new(
                 value: stored.value,
                 key: stored.key,
                 headers: stored.headers,
@@ -418,15 +418,15 @@ private class MockKafkaBroker
   end
 end
 
-describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
+describe "Colonnade Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
   describe "Protocol: CRC32C, ZigZag Varints & RecordBatch v2" do
     it "computes RFC 3720 CRC32C (Castagnoli) checksums accurately" do
-      Querious::Kafka::Protocol::Crc32c.checksum("123456789".to_slice).should eq(0xE3069283_u32)
-      Querious::Kafka::Protocol::Crc32c.checksum(Bytes.empty).should eq(0_u32)
+      Colonnade::Kafka::Protocol::Crc32c.checksum("123456789".to_slice).should eq(0xE3069283_u32)
+      Colonnade::Kafka::Protocol::Crc32c.checksum(Bytes.empty).should eq(0_u32)
     end
 
     it "round-trips ZigZag signed varint and varlong edge cases" do
-      wire = Querious::Kafka::Protocol::Wire
+      wire = Colonnade::Kafka::Protocol::Wire
       i32_cases = [0_i32, -1_i32, 1_i32, -2_i32, 2_i32, 63_i32, -64_i32, 127_i32, -128_i32, 100_000_i32, -100_000_i32, Int32::MAX, Int32::MIN]
       i32_cases.each do |val|
         io = IO::Memory.new
@@ -446,25 +446,25 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
 
     it "encodes/decodes RecordBatch v2 with keys, values, headers, and detects CRC32C corruption" do
       recs = [
-        Querious::Kafka::KafkaRecord.new(
+        Colonnade::Kafka::KafkaRecord.new(
           value: %({"id":1}),
           key: "k1",
           headers: [
-            Querious::Kafka::KafkaHeader.new("source", "querious"),
-            Querious::Kafka::KafkaHeader.new("empty", nil),
+            Colonnade::Kafka::KafkaHeader.new("source", "colonnade"),
+            Colonnade::Kafka::KafkaHeader.new("empty", nil),
           ],
           timestamp: 1_700_000_000_100_i64,
         ),
-        Querious::Kafka::KafkaRecord.new(
+        Colonnade::Kafka::KafkaRecord.new(
           value: nil,
           key: "k2".to_slice.dup,
-          headers: [] of Querious::Kafka::KafkaHeader,
+          headers: [] of Colonnade::Kafka::KafkaHeader,
           timestamp: 1_700_000_000_250_i64,
         ),
       ]
 
-      encoded = Querious::Kafka::Protocol::RecordBatchV2.encode(recs, base_offset: 42_i64)
-      decoded = Querious::Kafka::Protocol::RecordBatchV2.decode_all(encoded)
+      encoded = Colonnade::Kafka::Protocol::RecordBatchV2.encode(recs, base_offset: 42_i64)
+      decoded = Colonnade::Kafka::Protocol::RecordBatchV2.decode_all(encoded)
       decoded.size.should eq(1)
       batch = decoded[0]
       batch.magic.should eq(2_i8)
@@ -480,7 +480,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       String.new(batch.records[0].value.not_nil!).should eq(%({"id":1}))
       batch.records[0].headers.size.should eq(2)
       batch.records[0].headers[0].key.should eq("source")
-      batch.records[0].headers[0].value_string.should eq("querious")
+      batch.records[0].headers[0].value_string.should eq("colonnade")
       batch.records[0].headers[1].key.should eq("empty")
       batch.records[0].headers[1].value.should be_nil
 
@@ -491,8 +491,8 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       # Flip one bit in the CRC-protected body and verify CorruptBatchError is raised
       corrupted = encoded.dup
       corrupted[corrupted.size - 1] ^= 0x01_u8
-      expect_raises(Querious::Kafka::CorruptBatchError) do
-        Querious::Kafka::Protocol::RecordBatchV2.decode_all(corrupted)
+      expect_raises(Colonnade::Kafka::CorruptBatchError) do
+        Colonnade::Kafka::Protocol::RecordBatchV2.decode_all(corrupted)
       end
     end
   end
@@ -501,19 +501,19 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
     it "executes api_versions, metadata, produce, fetch, list_offset, commit_offset, and fetch_offset" do
       broker = MockKafkaBroker.new
       broker.create_topic("orders", num_partitions: 2)
-      client = Querious::Kafka::Client.new(broker.host, broker.port)
+      client = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
       begin
         # ApiVersions
         versions = client.api_versions
         api_keys = versions.map(&.api_key)
-        api_keys.should contain(Querious::Kafka::Protocol::PRODUCE)
-        api_keys.should contain(Querious::Kafka::Protocol::FETCH)
-        api_keys.should contain(Querious::Kafka::Protocol::LIST_OFFSETS)
-        api_keys.should contain(Querious::Kafka::Protocol::METADATA)
-        api_keys.should contain(Querious::Kafka::Protocol::OFFSET_COMMIT)
-        api_keys.should contain(Querious::Kafka::Protocol::OFFSET_FETCH)
-        api_keys.should contain(Querious::Kafka::Protocol::API_VERSIONS)
+        api_keys.should contain(Colonnade::Kafka::Protocol::PRODUCE)
+        api_keys.should contain(Colonnade::Kafka::Protocol::FETCH)
+        api_keys.should contain(Colonnade::Kafka::Protocol::LIST_OFFSETS)
+        api_keys.should contain(Colonnade::Kafka::Protocol::METADATA)
+        api_keys.should contain(Colonnade::Kafka::Protocol::OFFSET_COMMIT)
+        api_keys.should contain(Colonnade::Kafka::Protocol::OFFSET_FETCH)
+        api_keys.should contain(Colonnade::Kafka::Protocol::API_VERSIONS)
 
         # Metadata
         meta = client.metadata(["orders"])
@@ -529,17 +529,17 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
 
         # Produce two batches
         b1 = client.produce("orders", 0, [
-          Querious::Kafka::KafkaRecord.new(
+          Colonnade::Kafka::KafkaRecord.new(
             value: "msg-0",
             key: "k0",
-            headers: [Querious::Kafka::KafkaHeader.new("trace", "abc")],
+            headers: [Colonnade::Kafka::KafkaHeader.new("trace", "abc")],
           ),
-          Querious::Kafka::KafkaRecord.new(value: "msg-1", key: "k1"),
+          Colonnade::Kafka::KafkaRecord.new(value: "msg-1", key: "k1"),
         ])
         b1.should eq(0_i64)
 
         b2 = client.produce("orders", 0, [
-          Querious::Kafka::KafkaRecord.new(value: "msg-2", key: "k2"),
+          Colonnade::Kafka::KafkaRecord.new(value: "msg-2", key: "k2"),
         ])
         b2.should eq(2_i64)
 
@@ -577,7 +577,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       with_checked_pool do |pool|
         broker = MockKafkaBroker.new
         broker.create_topic("sales_topic", num_partitions: 1)
-        client = Querious::Kafka::Client.new(broker.host, broker.port)
+        client = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
         begin
           schema = Arrow::Schema.new([
@@ -586,23 +586,23 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
             Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
           ])
 
-          src_batch = Querious::Connectors::NdjsonCodec.parse_lines([
+          src_batch = Colonnade::Connectors::NdjsonCodec.parse_lines([
             %({"id":1,"region":"east","amount":10.5}),
             %({"id":2,"region":"west","amount":25.0}),
             %({"id":3,"region":"east","amount":19.5}),
             %({"id":4,"region":"north","amount":5.0}),
           ], schema, pool)
-          raw_table = Querious::MemoryTable.new(schema, [src_batch])
+          raw_table = Colonnade::MemoryTable.new(schema, [src_batch])
 
           begin
-            session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+            session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
             session.register_table("raw_sales", raw_table)
 
             # Stream filtered SQL query results into Kafka via KafkaSink
             sink_stream = session.execute_stream(
               session.sql("SELECT id, region, amount FROM raw_sales WHERE amount >= 10.0 ORDER BY id")
             )
-            written = Querious::Kafka::KafkaSink.write_stream(
+            written = Colonnade::Kafka::KafkaSink.write_stream(
               sink_stream,
               client,
               "sales_topic",
@@ -618,7 +618,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
             raw_fetched.map(&.key_string).should eq(["east", "west", "east"])
 
             # Register bounded KafkaSourceTable and query with SQL GROUP BY + projection pushdown
-            kafka_tbl = Querious::Kafka::KafkaSourceTable.new(
+            kafka_tbl = Colonnade::Kafka::KafkaSourceTable.new(
               host: broker.host,
               port: broker.port,
               topic: "sales_topic",
@@ -626,7 +626,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
               bounded: true,
               group_id: "sales-sql-group",
             )
-            kafka_tbl.boundedness.should eq(Querious::Boundedness::Bounded)
+            kafka_tbl.boundedness.should eq(Colonnade::Boundedness::Bounded)
             session.register_table("kafka_sales", kafka_tbl)
 
             agg_plan = session.sql("SELECT region, SUM(amount) AS total FROM kafka_sales GROUP BY region ORDER BY region")
@@ -656,10 +656,10 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
 
             # Produce 1 more record and verify resuming via group_id reads ONLY the new record!
             client.produce("sales_topic", 0, [
-              Querious::Kafka::KafkaRecord.new(value: %({"id":5,"region":"south","amount":99.0})),
+              Colonnade::Kafka::KafkaRecord.new(value: %({"id":5,"region":"south","amount":99.0})),
             ])
 
-            resumed_tbl = Querious::Kafka::KafkaSourceTable.new(
+            resumed_tbl = Colonnade::Kafka::KafkaSourceTable.new(
               client: client,
               topic: "sales_topic",
               schema: schema,
@@ -695,7 +695,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       with_checked_pool do |pool|
         broker = MockKafkaBroker.new
         broker.create_topic("ticks", num_partitions: 2)
-        producer = Querious::Kafka::Client.new(broker.host, broker.port)
+        producer = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
         begin
           tick_schema = Arrow::Schema.new([
@@ -705,16 +705,16 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
 
           # Multi-partition bounded scan across partitions 0 and 1
           producer.produce("ticks", 0, [
-            Querious::Kafka::KafkaRecord.new(value: %({"seq":1,"val":10})),
-            Querious::Kafka::KafkaRecord.new(value: %({"seq":3,"val":30})),
+            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":1,"val":10})),
+            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":3,"val":30})),
           ])
           producer.produce("ticks", 1, [
-            Querious::Kafka::KafkaRecord.new(value: %({"seq":2,"val":20})),
-            Querious::Kafka::KafkaRecord.new(value: %({"seq":4,"val":40})),
+            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":2,"val":20})),
+            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":4,"val":40})),
           ])
 
-          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-          multi_tbl = Querious::Kafka::KafkaSourceTable.new(
+          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          multi_tbl = Colonnade::Kafka::KafkaSourceTable.new(
             host: broker.host,
             port: broker.port,
             topic: "ticks",
@@ -734,7 +734,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
 
           # Unbounded live tail on a fresh topic with async producer + SQL LIMIT
           broker.create_topic("live_ticks", num_partitions: 1)
-          live_tbl = Querious::Kafka::KafkaSourceTable.new(
+          live_tbl = Colonnade::Kafka::KafkaSourceTable.new(
             host: broker.host,
             port: broker.port,
             topic: "live_ticks",
@@ -742,7 +742,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
             bounded: false,
             poll_interval: 5.milliseconds,
           )
-          live_tbl.boundedness.should eq(Querious::Boundedness::Unbounded)
+          live_tbl.boundedness.should eq(Colonnade::Boundedness::Unbounded)
           session.register_table("live_ticks", live_tbl)
 
           spawn do
@@ -750,7 +750,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
               sleep 5.milliseconds
               break if producer.closed?
               producer.produce("live_ticks", 0, [
-                Querious::Kafka::KafkaRecord.new(value: %({"seq":#{i},"val":#{i * 10}})),
+                Colonnade::Kafka::KafkaRecord.new(value: %({"seq":#{i},"val":#{i * 10}})),
               ]) rescue break
             end
           end
@@ -786,7 +786,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       with_checked_pool do |pool|
         broker = MockKafkaBroker.new
         broker.create_topic("dbserver1.public.orders", num_partitions: 1)
-        producer = Querious::Kafka::Client.new(broker.host, broker.port)
+        producer = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
         begin
           # Produce Debezium snapshot read, inserts (direct & Kafka Connect envelope),
@@ -803,18 +803,18 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           producer.produce(
             "dbserver1.public.orders",
             0,
-            cdc_events.map { |json| Querious::Kafka::KafkaRecord.new(value: json) },
+            cdc_events.map { |json| Colonnade::Kafka::KafkaRecord.new(value: json) },
           ).should eq(0_i64)
 
           ctx = Fiber::ExecutionContext::Parallel.new("kafka-cdc-mv", maximum: 2)
-          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-          cdc_table = Querious::Kafka::KafkaSourceTable.new(
+          cdc_table = Colonnade::Kafka::KafkaSourceTable.new(
             host: broker.host,
             port: broker.port,
             topic: "dbserver1.public.orders",
             schema: orders_schema,
-            format: Querious::Connectors::PayloadFormat::DebeziumCdc,
+            format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
             bounded: true,
           )
           session.register_table("kafka_cdc_orders", cdc_table)
@@ -827,7 +827,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           SQL
 
           stream = session.execute_stream(session.sql(sql))
-          mv = Querious::MaterializedView.new(stream.schema)
+          mv = Colonnade::MaterializedView.new(stream.schema)
           mv.consume(stream)
 
           # west was completely retracted; east retains id=1 (40.0) + id=2 (50.0) = 90.0, cnt = 2
@@ -846,18 +846,18 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       with_checked_pool do |pool|
         broker = MockKafkaBroker.new
         broker.create_topic("live_cdc_orders", num_partitions: 1)
-        producer = Querious::Kafka::Client.new(broker.host, broker.port)
+        producer = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
         begin
           ctx = Fiber::ExecutionContext::Parallel.new("kafka-live-cdc", maximum: 2)
-          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-          cdc_table = Querious::Kafka::KafkaSourceTable.new(
+          cdc_table = Colonnade::Kafka::KafkaSourceTable.new(
             host: broker.host,
             port: broker.port,
             topic: "live_cdc_orders",
             schema: orders_schema,
-            format: Querious::Connectors::PayloadFormat::DebeziumCdc,
+            format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
             start_offset: 0_i64,
             end_offset: 3_i64,
             poll_interval: 5.milliseconds,
@@ -867,19 +867,19 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           spawn do
             sleep 5.milliseconds
             producer.produce("live_cdc_orders", 0, [
-              Querious::Kafka::KafkaRecord.new(value: %({"op":"c","before":null,"after":{"id":10,"region":"eu","amount":100.0}})),
+              Colonnade::Kafka::KafkaRecord.new(value: %({"op":"c","before":null,"after":{"id":10,"region":"eu","amount":100.0}})),
             ])
             sleep 5.milliseconds
             producer.produce("live_cdc_orders", 0, [
-              Querious::Kafka::KafkaRecord.new(value: %({"op":"u","before":{"id":10,"region":"eu","amount":100.0},"after":{"id":10,"region":"eu","amount":125.0}})),
-              Querious::Kafka::KafkaRecord.new(value: %({"op":"c","before":null,"after":{"id":11,"region":"eu","amount":25.0}})),
+              Colonnade::Kafka::KafkaRecord.new(value: %({"op":"u","before":{"id":10,"region":"eu","amount":100.0},"after":{"id":10,"region":"eu","amount":125.0}})),
+              Colonnade::Kafka::KafkaRecord.new(value: %({"op":"c","before":null,"after":{"id":11,"region":"eu","amount":25.0}})),
             ])
           end
 
           stream = session.execute_stream(
             session.sql("SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM live_cdc_orders GROUP BY region EMIT CHANGES")
           )
-          mv = Querious::MaterializedView.new(stream.schema)
+          mv = Colonnade::MaterializedView.new(stream.schema)
           mv.consume(stream)
 
           mv.row_count.should eq(1_i64)
@@ -897,32 +897,32 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       with_checked_pool do |pool|
         broker = MockKafkaBroker.new
         broker.create_topic("unbounded_cdc", num_partitions: 1)
-        producer = Querious::Kafka::Client.new(broker.host, broker.port)
+        producer = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
         begin
           producer.produce("unbounded_cdc", 0, [
-            Querious::Kafka::KafkaRecord.new(value: %({"op":"c","before":null,"after":{"id":1,"region":"apac","amount":42.0}})),
+            Colonnade::Kafka::KafkaRecord.new(value: %({"op":"c","before":null,"after":{"id":1,"region":"apac","amount":42.0}})),
           ])
 
-          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-          cdc_table = Querious::Kafka::KafkaSourceTable.new(
+          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          cdc_table = Colonnade::Kafka::KafkaSourceTable.new(
             host: broker.host,
             port: broker.port,
             topic: "unbounded_cdc",
             schema: orders_schema,
-            format: Querious::Connectors::PayloadFormat::DebeziumCdc,
+            format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
             bounded: false,
             poll_interval: 5.milliseconds,
           )
-          cdc_table.boundedness.should eq(Querious::Boundedness::Unbounded)
+          cdc_table.boundedness.should eq(Colonnade::Boundedness::Unbounded)
           session.register_table("unbounded_cdc", cdc_table)
 
-          cancel = Querious::CancellationToken.new
+          cancel = Colonnade::CancellationToken.new
           stream = session.execute_stream(
             session.sql("SELECT region, SUM(amount) AS total FROM unbounded_cdc GROUP BY region EMIT CHANGES"),
             cancellation: cancel,
           )
-          mv = Querious::MaterializedView.new(stream.schema)
+          mv = Colonnade::MaterializedView.new(stream.schema)
           begin
             # Read first changelog batch, then cancel and close stream cleanly
             msg = stream.next_message
@@ -950,30 +950,30 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
   describe "Real-Broker Wire Protocol Regressions (Gzip, FindCoordinator, CreateTopics, acks=0, Control Batches)" do
     it "encodes and decodes gzip-compressed RecordBatch v2 batches with CRC32C verification" do
       recs = [
-        Querious::Kafka::KafkaRecord.new(
+        Colonnade::Kafka::KafkaRecord.new(
           value: ("compressed-payload-" * 30) + "-0",
           key: "gk0",
-          headers: [Querious::Kafka::KafkaHeader.new("codec", "gzip")],
+          headers: [Colonnade::Kafka::KafkaHeader.new("codec", "gzip")],
           timestamp: 1_700_000_001_000_i64,
         ),
-        Querious::Kafka::KafkaRecord.new(
+        Colonnade::Kafka::KafkaRecord.new(
           value: ("compressed-payload-" * 30) + "-1",
           key: "gk1",
           timestamp: 1_700_000_002_000_i64,
         ),
       ]
 
-      raw_encoded = Querious::Kafka::Protocol::RecordBatchV2.encode(recs, base_offset: 10_i64)
-      gzip_encoded = Querious::Kafka::Protocol::RecordBatchV2.encode(
+      raw_encoded = Colonnade::Kafka::Protocol::RecordBatchV2.encode(recs, base_offset: 10_i64)
+      gzip_encoded = Colonnade::Kafka::Protocol::RecordBatchV2.encode(
         recs,
         base_offset: 10_i64,
-        attributes: Querious::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
+        attributes: Colonnade::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
       )
       gzip_encoded.size.should be < raw_encoded.size
 
-      decoded = Querious::Kafka::Protocol::RecordBatchV2.decode_all(gzip_encoded)
+      decoded = Colonnade::Kafka::Protocol::RecordBatchV2.decode_all(gzip_encoded)
       decoded.size.should eq(1)
-      decoded[0].compression_codec.should eq(Querious::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP)
+      decoded[0].compression_codec.should eq(Colonnade::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP)
       decoded[0].control_batch?.should be_false
       decoded[0].records.size.should eq(2)
       String.new(decoded[0].records[0].key.not_nil!).should eq("gk0")
@@ -984,8 +984,8 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
       # Corrupting a byte inside compressed body must fail CRC32C check
       bad = gzip_encoded.dup
       bad[bad.size - 1] ^= 0xFF_u8
-      expect_raises(Querious::Kafka::CorruptBatchError) do
-        Querious::Kafka::Protocol::RecordBatchV2.decode_all(bad)
+      expect_raises(Colonnade::Kafka::CorruptBatchError) do
+        Colonnade::Kafka::Protocol::RecordBatchV2.decode_all(bad)
       end
     end
 
@@ -996,7 +996,7 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
         coordinator_host: coord_broker.host,
         coordinator_port: coord_broker.port,
       )
-      client = Querious::Kafka::Client.new(bootstrap_broker.host, bootstrap_broker.port)
+      client = Colonnade::Kafka::Client.new(bootstrap_broker.host, bootstrap_broker.port)
 
       begin
         # Cold broker returns empty topics on OffsetFetch v1 -> Client triggers FindCoordinator -> routes to coord_broker!
@@ -1017,12 +1017,12 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
     it "supports CreateTopics (API Key 19), acks=0 one-way Produce without desync, and skipping control batches" do
       with_checked_pool do |pool|
         broker = MockKafkaBroker.new
-        client = Querious::Kafka::Client.new(broker.host, broker.port)
+        client = Colonnade::Kafka::Client.new(broker.host, broker.port)
 
         begin
           # CreateTopics
           client.create_topic("created_topic", num_partitions: 2, replication_factor: 1_i16)
-          expect_raises(Querious::Kafka::KafkaError) do
+          expect_raises(Colonnade::Kafka::KafkaError) do
             client.create_topic("created_topic", num_partitions: 2)
           end
           client.create_topic("created_topic", num_partitions: 2, ignore_already_exists: true)
@@ -1034,12 +1034,12 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           client.produce(
             "created_topic",
             0,
-            [Querious::Kafka::KafkaRecord.new(value: %({"id":1}))],
+            [Colonnade::Kafka::KafkaRecord.new(value: %({"id":1}))],
             acks: 0_i16,
           ).should eq(-1_i64)
 
           # Wait briefly for broker to ingest acks=0 frame, then verify normal RPC works cleanly
-          fetched = [] of Querious::Kafka::FetchedRecord
+          fetched = [] of Colonnade::Kafka::FetchedRecord
           20.times do
             fetched = client.fetch("created_topic", 0, 0_i64)
             break unless fetched.empty?
@@ -1053,8 +1053,8 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           client.produce(
             "created_topic",
             0,
-            [Querious::Kafka::KafkaRecord.new(value: %({"id":2}))],
-            compression: Querious::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
+            [Colonnade::Kafka::KafkaRecord.new(value: %({"id":2}))],
+            compression: Colonnade::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
           ).should eq(2_i64)
 
           # Fetch starting at offset 1 (the control batch) must skip it and return offset 2
@@ -1067,10 +1067,10 @@ describe "Querious Kafka Pure-Crystal Wire Protocol, Client, Source & Sink" do
           schema = Arrow::Schema.new([
             Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
           ])
-          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
           session.register_table(
             "ctrl_tbl",
-            Querious::Kafka::KafkaSourceTable.new(client: client, topic: "created_topic", schema: schema, bounded: true),
+            Colonnade::Kafka::KafkaSourceTable.new(client: client, topic: "created_topic", schema: schema, bounded: true),
           )
           batches = session.collect(session.sql("SELECT id FROM ctrl_tbl ORDER BY id"))
           ids = [] of Int64
