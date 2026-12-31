@@ -1,6 +1,6 @@
-# Standalone live Redpanda (Kafka) interoperability validation suite for `colonnade-kafka`.
+# Standalone live Redpanda (Kafka) interoperability validation suite for `queryflow-kafka`.
 #
-# Run from `shards/colonnade-kafka`:
+# Run from `shards/queryflow-kafka`:
 #   crystal run -Dexecution_context interop/validate.cr
 #
 # Optional environment overrides:
@@ -8,7 +8,7 @@
 #   REDPANDA_IMAGE - container image (default: redpandadata/redpanda:v24.3.6)
 
 require "socket"
-require "../src/colonnade-kafka"
+require "../src/queryflow-kafka"
 
 REDPANDA_IMAGE = ENV["REDPANDA_IMAGE"]? || "redpandadata/redpanda:v24.3.6"
 
@@ -88,7 +88,7 @@ def wait_for_kafka_ready(host : String, port : Int32, timeout : Time::Span = 60.
 
   while Time.instant < deadline
     begin
-      client = Colonnade::Kafka::Client.new(host, port, client_id: "colonnade-ready-probe")
+      client = QueryFlow::Kafka::Client.new(host, port, client_id: "queryflow-ready-probe")
       begin
         versions = client.api_versions
         meta = client.metadata(nil)
@@ -121,10 +121,10 @@ end
 cli = detect_container_cli
 port = find_free_port
 kafka_host = "127.0.0.1"
-container_name = "colonnade-kafka-interop-#{Process.pid}-#{Random.rand(100_000)}"
+container_name = "queryflow-kafka-interop-#{Process.pid}-#{Random.rand(100_000)}"
 run_id = "#{Time.utc.to_unix_ms}-#{Random.rand(10_000)}"
 
-puts "=== colonnade-kafka Live Redpanda Interop Validation ==="
+puts "=== queryflow-kafka Live Redpanda Interop Validation ==="
 puts "Container CLI : #{cli}"
 puts "Image         : #{REDPANDA_IMAGE}"
 puts "Broker        : #{kafka_host}:#{port}"
@@ -156,25 +156,25 @@ runner = ValidationRunner.new
 begin
   wait_for_kafka_ready(kafka_host, port, timeout: 60.seconds)
 
-  events_topic = "colonnade-interop-events-#{run_id}"
+  events_topic = "queryflow-interop-events-#{run_id}"
 
   # 1. ApiVersions & CreateTopics + Metadata discovery
   runner.section("1. ApiVersions, CreateTopics & Metadata discovery") do
-    client = Colonnade::Kafka::Client.new(kafka_host, port, client_id: "colonnade-interop")
+    client = QueryFlow::Kafka::Client.new(kafka_host, port, client_id: "queryflow-interop")
     begin
       versions = client.api_versions
       runner.assert(versions.size > 5, "expected multiple API versions, got #{versions.size}")
       keys = versions.map(&.api_key)
       [
-        Colonnade::Kafka::Protocol::PRODUCE,
-        Colonnade::Kafka::Protocol::FETCH,
-        Colonnade::Kafka::Protocol::LIST_OFFSETS,
-        Colonnade::Kafka::Protocol::METADATA,
-        Colonnade::Kafka::Protocol::OFFSET_COMMIT,
-        Colonnade::Kafka::Protocol::OFFSET_FETCH,
-        Colonnade::Kafka::Protocol::FIND_COORDINATOR,
-        Colonnade::Kafka::Protocol::API_VERSIONS,
-        Colonnade::Kafka::Protocol::CREATE_TOPICS,
+        QueryFlow::Kafka::Protocol::PRODUCE,
+        QueryFlow::Kafka::Protocol::FETCH,
+        QueryFlow::Kafka::Protocol::LIST_OFFSETS,
+        QueryFlow::Kafka::Protocol::METADATA,
+        QueryFlow::Kafka::Protocol::OFFSET_COMMIT,
+        QueryFlow::Kafka::Protocol::OFFSET_FETCH,
+        QueryFlow::Kafka::Protocol::FIND_COORDINATOR,
+        QueryFlow::Kafka::Protocol::API_VERSIONS,
+        QueryFlow::Kafka::Protocol::CREATE_TOPICS,
       ].each do |k|
         runner.assert(keys.includes?(k), "broker missing expected API key #{k}")
       end
@@ -198,14 +198,14 @@ begin
 
   # 2. Produce 10 keyed JSON/binary records + headers + ListOffsets + Fetch byte-for-byte
   runner.section("2. Produce, ListOffsets & Fetch byte-for-byte (+ headers & mid-batch)") do
-    client = Colonnade::Kafka::Client.new(kafka_host, port, client_id: "colonnade-interop")
+    client = QueryFlow::Kafka::Client.new(kafka_host, port, client_id: "queryflow-interop")
     begin
       partition = 0
-      runner.assert_eq(client.list_offset(events_topic, partition, Colonnade::Kafka::Protocol::EARLIEST_TIMESTAMP), 0_i64, "initial earliest")
-      runner.assert_eq(client.list_offset(events_topic, partition, Colonnade::Kafka::Protocol::LATEST_TIMESTAMP), 0_i64, "initial latest")
+      runner.assert_eq(client.list_offset(events_topic, partition, QueryFlow::Kafka::Protocol::EARLIEST_TIMESTAMP), 0_i64, "initial earliest")
+      runner.assert_eq(client.list_offset(events_topic, partition, QueryFlow::Kafka::Protocol::LATEST_TIMESTAMP), 0_i64, "initial latest")
 
       base_ts = Time.utc.to_unix_ms
-      records = Array(Colonnade::Kafka::KafkaRecord).new(10) do |i|
+      records = Array(QueryFlow::Kafka::KafkaRecord).new(10) do |i|
         key_bytes = "key-#{i}".to_slice.dup
         val_bytes = if i.even?
                       %({"idx":#{i},"kind":"json","payload":"hello-#{i}"}).to_slice.dup
@@ -213,10 +213,10 @@ begin
                       Bytes[0x00_u8, 0x01_u8, 0x7F_u8, 0x80_u8, i.to_u8, 0xFE_u8, 0xFF_u8]
                     end
         headers = [
-          Colonnade::Kafka::KafkaHeader.new("x-idx", i.to_s),
-          Colonnade::Kafka::KafkaHeader.new("x-null-hdr", nil),
+          QueryFlow::Kafka::KafkaHeader.new("x-idx", i.to_s),
+          QueryFlow::Kafka::KafkaHeader.new("x-null-hdr", nil),
         ]
-        Colonnade::Kafka::KafkaRecord.new(
+        QueryFlow::Kafka::KafkaRecord.new(
           value: val_bytes,
           key: key_bytes,
           headers: headers,
@@ -226,7 +226,7 @@ begin
 
       runner.assert_eq(client.produce(events_topic, partition, records[0, 6]), 0_i64, "first batch base_offset")
       runner.assert_eq(client.produce(events_topic, partition, records[6, 4]), 6_i64, "second batch base_offset")
-      runner.assert_eq(client.list_offset(events_topic, partition, Colonnade::Kafka::Protocol::LATEST_TIMESTAMP), 10_i64, "latest offset after produce")
+      runner.assert_eq(client.list_offset(events_topic, partition, QueryFlow::Kafka::Protocol::LATEST_TIMESTAMP), 10_i64, "latest offset after produce")
 
       fetched, hwm = client.fetch_with_watermark(events_topic, partition, 0_i64)
       runner.assert_eq(hwm, 10_i64, "high_watermark")
@@ -256,9 +256,9 @@ begin
 
   # 3. Consumer group OffsetCommit / OffsetFetch & FindCoordinator
   runner.section("3. Consumer group OffsetCommit / OffsetFetch & FindCoordinator") do
-    client = Colonnade::Kafka::Client.new(kafka_host, port, client_id: "colonnade-interop")
+    client = QueryFlow::Kafka::Client.new(kafka_host, port, client_id: "queryflow-interop")
     begin
-      group = "colonnade-interop-grp-#{run_id}"
+      group = "queryflow-interop-grp-#{run_id}"
       runner.assert_eq(client.fetch_offset(group, events_topic, 0), -1_i64, "initial uncommitted offset")
 
       client.commit_offset(group, events_topic, 0, 7_i64, metadata: "checkpoint-7")
@@ -275,38 +275,38 @@ begin
 
   # 4. Gzip RecordBatch v2 + acks=-1 & acks=0 Produce & Fetch
   runner.section("4. Gzip RecordBatch v2 & acks=-1/acks=0 Produce & Fetch") do
-    client = Colonnade::Kafka::Client.new(kafka_host, port, client_id: "colonnade-interop")
+    client = QueryFlow::Kafka::Client.new(kafka_host, port, client_id: "queryflow-interop")
     begin
-      gzip_topic = "colonnade-interop-gzip-#{run_id}"
+      gzip_topic = "queryflow-interop-gzip-#{run_id}"
       client.create_topic(gzip_topic, num_partitions: 1)
 
-      big_val = "colonnade-gzip-record-" * 40
+      big_val = "queryflow-gzip-record-" * 40
       gzip_records = [
-        Colonnade::Kafka::KafkaRecord.new(
+        QueryFlow::Kafka::KafkaRecord.new(
           value: big_val + "-0",
           key: "gk-0",
-          headers: [Colonnade::Kafka::KafkaHeader.new("x-codec", "gzip")],
+          headers: [QueryFlow::Kafka::KafkaHeader.new("x-codec", "gzip")],
         ),
-        Colonnade::Kafka::KafkaRecord.new(value: big_val + "-1", key: "gk-1"),
+        QueryFlow::Kafka::KafkaRecord.new(value: big_val + "-1", key: "gk-1"),
       ]
       base = client.produce(
         gzip_topic,
         0,
         gzip_records,
         acks: -1_i16,
-        compression: Colonnade::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
+        compression: QueryFlow::Kafka::Protocol::RecordBatchV2::COMPRESSION_GZIP,
       )
       runner.assert_eq(base, 0_i64, "gzip produce base_offset")
 
       acks0_ret = client.produce(
         gzip_topic,
         0,
-        [Colonnade::Kafka::KafkaRecord.new(value: "acks0-msg", key: "k-acks0")],
+        [QueryFlow::Kafka::KafkaRecord.new(value: "acks0-msg", key: "k-acks0")],
         acks: 0_i16,
       )
       runner.assert_eq(acks0_ret, -1_i64, "acks=0 return value")
 
-      fetched = [] of Colonnade::Kafka::FetchedRecord
+      fetched = [] of QueryFlow::Kafka::FetchedRecord
       20.times do
         fetched = client.fetch(gzip_topic, 0, 0_i64, max_wait_ms: 50)
         break if fetched.size >= 3
@@ -324,12 +324,12 @@ begin
   # 5. KafkaSink + KafkaSourceTable SQL GROUP BY, group_id resume, multi-partition, live LIMIT & Debezium CDC
   runner.section("5. KafkaSink -> KafkaSourceTable SQL GROUP BY, resume, multi-partition, live LIMIT & CDC") do
     with_checked_pool(runner) do |pool|
-      client = Colonnade::Kafka::Client.new(kafka_host, port, client_id: "colonnade-interop")
+      client = QueryFlow::Kafka::Client.new(kafka_host, port, client_id: "queryflow-interop")
       begin
-        sales_topic = "colonnade-interop-sales-#{run_id}"
-        multi_topic = "colonnade-interop-multi-#{run_id}"
-        live_topic = "colonnade-interop-live-#{run_id}"
-        cdc_topic = "colonnade-interop-cdc-#{run_id}"
+        sales_topic = "queryflow-interop-sales-#{run_id}"
+        multi_topic = "queryflow-interop-multi-#{run_id}"
+        live_topic = "queryflow-interop-live-#{run_id}"
+        cdc_topic = "queryflow-interop-cdc-#{run_id}"
 
         client.create_topic(sales_topic, num_partitions: 1)
         client.create_topic(multi_topic, num_partitions: 2)
@@ -342,22 +342,22 @@ begin
           Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
 
-        src_batch = Colonnade::Connectors::NdjsonCodec.parse_lines([
+        src_batch = QueryFlow::Connectors::NdjsonCodec.parse_lines([
           %({"id":1,"region":"east","amount":10.5}),
           %({"id":2,"region":"west","amount":25.0}),
           %({"id":3,"region":"east","amount":19.5}),
           %({"id":4,"region":"north","amount":5.0}),
         ], schema, pool)
-        raw_table = Colonnade::MemoryTable.new(schema, [src_batch])
+        raw_table = QueryFlow::MemoryTable.new(schema, [src_batch])
 
         begin
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
           session.register_table("raw_sales", raw_table)
 
           sink_stream = session.execute_stream(
             session.sql("SELECT id, region, amount FROM raw_sales WHERE amount >= 10.0 ORDER BY id")
           )
-          written = Colonnade::Kafka::KafkaSink.write_stream(
+          written = QueryFlow::Kafka::KafkaSink.write_stream(
             sink_stream,
             client,
             sales_topic,
@@ -367,8 +367,8 @@ begin
           )
           runner.assert_eq(written, 3_i64, "KafkaSink written count")
 
-          grp = "colonnade-sql-grp-#{run_id}"
-          kafka_tbl = Colonnade::Kafka::KafkaSourceTable.new(
+          grp = "queryflow-sql-grp-#{run_id}"
+          kafka_tbl = QueryFlow::Kafka::KafkaSourceTable.new(
             host: kafka_host,
             port: port,
             topic: sales_topic,
@@ -399,10 +399,10 @@ begin
           # Verify committed offset and resume reading only new record
           runner.assert_eq(client.fetch_offset(grp, sales_topic, 0), 3_i64, "auto-committed offset")
           client.produce(sales_topic, 0, [
-            Colonnade::Kafka::KafkaRecord.new(value: %({"id":5,"region":"south","amount":99.0})),
+            QueryFlow::Kafka::KafkaRecord.new(value: %({"id":5,"region":"south","amount":99.0})),
           ])
 
-          resumed_tbl = Colonnade::Kafka::KafkaSourceTable.new(
+          resumed_tbl = QueryFlow::Kafka::KafkaSourceTable.new(
             client: client,
             topic: sales_topic,
             schema: schema,
@@ -429,16 +429,16 @@ begin
             Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
           ])
           client.produce(multi_topic, 0, [
-            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":1,"val":10})),
-            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":3,"val":30})),
+            QueryFlow::Kafka::KafkaRecord.new(value: %({"seq":1,"val":10})),
+            QueryFlow::Kafka::KafkaRecord.new(value: %({"seq":3,"val":30})),
           ])
           client.produce(multi_topic, 1, [
-            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":2,"val":20})),
-            Colonnade::Kafka::KafkaRecord.new(value: %({"seq":4,"val":40})),
+            QueryFlow::Kafka::KafkaRecord.new(value: %({"seq":2,"val":20})),
+            QueryFlow::Kafka::KafkaRecord.new(value: %({"seq":4,"val":40})),
           ])
           session.register_table(
             "redpanda_multi",
-            Colonnade::Kafka::KafkaSourceTable.new(
+            QueryFlow::Kafka::KafkaSourceTable.new(
               host: kafka_host,
               port: port,
               topic: multi_topic,
@@ -457,7 +457,7 @@ begin
           # Unbounded live tail with async producer + SQL LIMIT cancellation
           session.register_table(
             "redpanda_live",
-            Colonnade::Kafka::KafkaSourceTable.new(
+            QueryFlow::Kafka::KafkaSourceTable.new(
               host: kafka_host,
               port: port,
               topic: live_topic,
@@ -466,14 +466,14 @@ begin
               poll_interval: 10.milliseconds,
             ),
           )
-          live_pub = Colonnade::Kafka::Client.new(kafka_host, port, client_id: "colonnade-live-pub")
+          live_pub = QueryFlow::Kafka::Client.new(kafka_host, port, client_id: "queryflow-live-pub")
           spawn do
             begin
               1_i64.upto(8_i64) do |i|
                 sleep(10.milliseconds)
                 break if live_pub.closed?
                 live_pub.produce(live_topic, 0, [
-                  Colonnade::Kafka::KafkaRecord.new(value: %({"seq":#{i},"val":#{i * 10}})),
+                  QueryFlow::Kafka::KafkaRecord.new(value: %({"seq":#{i},"val":#{i * 10}})),
                 ]) rescue break
               end
             ensure
@@ -499,21 +499,21 @@ begin
             %({"op":"u","before":{"id":1,"region":"east","amount":10.0},"after":{"id":1,"region":"east","amount":40.0},"ts_ms":1002}),
             %({"op":"d","before":{"id":2,"region":"west","amount":50.0},"after":null,"ts_ms":1003}),
           ]
-          client.produce(cdc_topic, 0, cdc_events.map { |j| Colonnade::Kafka::KafkaRecord.new(value: j) })
+          client.produce(cdc_topic, 0, cdc_events.map { |j| QueryFlow::Kafka::KafkaRecord.new(value: j) })
 
-          cdc_tbl = Colonnade::Kafka::KafkaSourceTable.new(
+          cdc_tbl = QueryFlow::Kafka::KafkaSourceTable.new(
             host: kafka_host,
             port: port,
             topic: cdc_topic,
             schema: schema,
-            format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
+            format: QueryFlow::Connectors::PayloadFormat::DebeziumCdc,
             bounded: true,
           )
           session.register_table("redpanda_cdc", cdc_tbl)
           cdc_stream = session.execute_stream(
             session.sql("SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM redpanda_cdc GROUP BY region EMIT CHANGES")
           )
-          mv = Colonnade::MaterializedView.new(cdc_stream.schema)
+          mv = QueryFlow::MaterializedView.new(cdc_stream.schema)
           mv.consume(cdc_stream)
           runner.assert_eq(mv.rows, [{"region" => "east", "total" => 40.0, "cnt" => 1_i64}], "Redpanda CDC MaterializedView")
         ensure

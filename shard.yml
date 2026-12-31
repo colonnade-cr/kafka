@@ -1,4 +1,4 @@
-name: colonnade-kafka
+name: queryflow-kafka
 version: 0.1.0
 
 authors:
@@ -6,14 +6,14 @@ authors:
 
 description: |
   Pure-Crystal Kafka / Redpanda binary wire protocol client, streaming TableProvider
-  source (JSON & Debezium CDC), and RecordBatchStream sink for Colonnade.
+  source (JSON & Debezium CDC), and RecordBatchStream sink for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  colonnade-connectors:
-    github: colonnade-cr/connectors
+  queryflow-connectors:
+    github: queryflow-cr/connectors
     branch: main
   kafka:
     github: Qard/kafka.cr
