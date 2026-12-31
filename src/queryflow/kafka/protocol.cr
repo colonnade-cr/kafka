@@ -1,22 +1,22 @@
 require "kafka"
-require "colonnade-connectors"
+require "queryflow-connectors"
 
-module Colonnade
+module QueryFlow
   # Pure-Crystal Apache Kafka / Redpanda wire protocol client (re-exported from
   # `Qard/kafka.cr`), streaming/bounded `KafkaSourceTable`, and batched
-  # `KafkaSink` for Colonnade.
+  # `KafkaSink` for QueryFlow.
   #
   # ```
-  # require "colonnade-kafka"
+  # require "queryflow-kafka"
   #
   # schema = Arrow::Schema.new([
   #   Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
   #   Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
   # ])
-  # session = Colonnade::Session.new
+  # session = QueryFlow::Session.new
   # session.register_table(
   #   "orders",
-  #   Colonnade::Kafka::KafkaSourceTable.new(
+  #   QueryFlow::Kafka::KafkaSourceTable.new(
   #     host: "127.0.0.1",
   #     port: 9092,
   #     topic: "orders",
